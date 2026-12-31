@@ -6,6 +6,7 @@ members = [
     "crates/corpus-dedup-exact",
     "crates/corpus-dedup-fuzzy",
     "crates/corpus-dedup-semantic",
+    "crates/corpus-dedup-arrow",
 ]
 
 [workspace.package]
@@ -22,6 +23,9 @@ corpus-dedup-core = { path = "crates/corpus-dedup-core", version = "0.1.0" }
 corpus-dedup-exact = { path = "crates/corpus-dedup-exact", version = "0.1.0" }
 corpus-dedup-fuzzy = { path = "crates/corpus-dedup-fuzzy", version = "0.1.0" }
 corpus-dedup-semantic = { path = "crates/corpus-dedup-semantic", version = "0.1.0" }
+corpus-dedup-arrow = { path = "crates/corpus-dedup-arrow", version = "0.1.0" }
+arrow-array = "59"
+arrow-schema = "59"
 decontam-norm = "0.1.0"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 blake3 = "1.8"

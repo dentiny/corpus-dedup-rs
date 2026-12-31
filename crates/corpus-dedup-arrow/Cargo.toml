@@ -1,0 +1,22 @@
+[package]
+name = "corpus-dedup-arrow"
+description = "Standalone Apache Arrow v59 zero-copy RecordBatch deduplication operator for corpus-dedup-rs (zero Parquet deps)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+arrow-array.workspace = true
+arrow-schema.workspace = true
+corpus-dedup-core.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+corpus-dedup-exact.workspace = true
+corpus-dedup-fuzzy.workspace = true
+corpus-dedup-rs = { path = "../.." }
+corpus-dedup-semantic.workspace = true
