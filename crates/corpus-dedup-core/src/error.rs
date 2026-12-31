@@ -2,7 +2,7 @@
 
 use thiserror::Error;
 
-use crate::types::DocId;
+use crate::dedup::DocId;
 
 /// Result alias using [`DedupError`].
 pub type Result<T> = std::result::Result<T, DedupError>;

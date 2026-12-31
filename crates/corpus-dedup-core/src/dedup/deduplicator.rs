@@ -1,7 +1,9 @@
 //! Core deduplicator trait shared across exact, fuzzy, semantic, and pipeline stages.
 
 use crate::error::Result;
-use crate::types::{DedupDecision, DedupTier, DocRecord};
+
+use super::decision::{DedupDecision, DedupTier};
+use super::document::DocRecord;
 
 /// Object-safe, non-destructive deduplication operator.
 ///
@@ -9,7 +11,7 @@ use crate::types::{DedupDecision, DedupTier, DocRecord};
 /// Implementations must uphold the following invariants:
 /// 1. **Row conservation & 1:1 alignment**: `output.len() == docs.len()` and
 ///    `output[i].doc_id == docs[i].meta.id` for every index `i`.
-/// 2. **Fail-closed validation**: invalid inputs (such as duplicate [`DocId`](crate::types::DocId)s
+/// 2. **Fail-closed validation**: invalid inputs (such as duplicate [`DocId`](super::DocId)s
 ///    or non-finite scores/embeddings) return `Err(DedupError)` rather than silently dropping rows.
 /// 3. **Determinism**: identical inputs produce identical [`DedupDecision`] outputs across
 ///    thread counts and in-memory vs. out-of-core execution modes.
@@ -27,8 +29,8 @@ pub trait Deduplicator: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::Deduplicator;
+    use crate::dedup::{validate_doc_batch, DedupDecision, DedupTier, DocId, DocRecord};
     use crate::error::Result;
-    use crate::types::{validate_doc_batch, DedupDecision, DedupTier, DocId, DocRecord};
 
     struct PassThroughDeduplicator;
 

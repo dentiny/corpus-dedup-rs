@@ -1,91 +1,14 @@
-//! Deterministic winner-election policies for duplicate clusters.
+//! Built-in [`WinnerPolicy`] implementations and serializable policy selector.
 
 use std::cmp::Ordering;
 
 use serde::{Deserialize, Serialize};
 
-use crate::types::DocMeta;
+use crate::dedup::DocMeta;
 
-/// Policy governing which document survives as the representative of a duplicate cluster.
-///
-/// # Contract
-/// - [`WinnerPolicy::compare`] returns [`Ordering::Greater`] when `candidate` is strictly
-///   preferred over `incumbent`, [`Ordering::Less`] when `incumbent` is preferred, and
-///   [`Ordering::Equal`] when the policy considers them tied.
-/// - Any [`Ordering::Equal`] tie is broken deterministically by preferring the **smaller
-///   [`DocId`](crate::types::DocId)** via [`WinnerPolicy::compare_deterministic`] and
-///   [`WinnerPolicy::select_winner`], guaranteeing identical results regardless of thread
-///   scheduling or out-of-core partition order.
-pub trait WinnerPolicy: Send + Sync {
-    /// Compares `candidate` against `incumbent`.
-    ///
-    /// Returning [`Ordering::Greater`] means `candidate` should replace `incumbent` as winner.
-    fn compare(&self, candidate: &DocMeta, incumbent: &DocMeta) -> Ordering;
+use super::winner::WinnerPolicy;
 
-    /// Total, deterministic preference ordering with lowest [`DocId`](crate::types::DocId)
-    /// as the final tie-breaker.
-    #[inline]
-    fn compare_deterministic(&self, candidate: &DocMeta, incumbent: &DocMeta) -> Ordering {
-        self.compare(candidate, incumbent)
-            .then_with(|| incumbent.id.cmp(&candidate.id))
-    }
-
-    /// Returns `true` if `candidate` should replace `incumbent` under deterministic tie-breaking.
-    #[inline]
-    fn is_better(&self, candidate: &DocMeta, incumbent: &DocMeta) -> bool {
-        self.compare_deterministic(candidate, incumbent) == Ordering::Greater
-    }
-
-    /// Selects the unique winning representative from a non-empty cluster of documents.
-    ///
-    /// Returns `None` if `members` is empty.
-    fn select_winner<'a>(
-        &self,
-        members: impl IntoIterator<Item = &'a DocMeta>,
-    ) -> Option<&'a DocMeta>
-    where
-        Self: Sized,
-    {
-        let mut iter = members.into_iter();
-        let mut best = iter.next()?;
-        for candidate in iter {
-            if self.is_better(candidate, best) {
-                best = candidate;
-            }
-        }
-        Some(best)
-    }
-
-    /// Dyn-compatible helper that selects the unique winning representative from a slice.
-    ///
-    /// Returns `None` if `members` is empty.
-    fn select_winner_slice<'a>(&self, members: &'a [DocMeta]) -> Option<&'a DocMeta> {
-        let mut iter = members.iter();
-        let mut best = iter.next()?;
-        for candidate in iter {
-            if self.is_better(candidate, best) {
-                best = candidate;
-            }
-        }
-        Some(best)
-    }
-}
-
-impl<T: WinnerPolicy + ?Sized> WinnerPolicy for &T {
-    #[inline]
-    fn compare(&self, candidate: &DocMeta, incumbent: &DocMeta) -> Ordering {
-        (**self).compare(candidate, incumbent)
-    }
-}
-
-impl<T: WinnerPolicy + ?Sized> WinnerPolicy for Box<T> {
-    #[inline]
-    fn compare(&self, candidate: &DocMeta, incumbent: &DocMeta) -> Ordering {
-        (**self).compare(candidate, incumbent)
-    }
-}
-
-/// Prefers the document with the smallest [`DocId`](crate::types::DocId).
+/// Prefers the document with the smallest [`DocId`](crate::dedup::DocId).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LowestId;
 
@@ -99,7 +22,7 @@ impl WinnerPolicy for LowestId {
 /// Prefers the document with the highest `quality_score`.
 ///
 /// A document with `Some(score)` always beats one with `None`. Finite scores are
-/// compared with [`f32::total_cmp`], and ties fall back to lowest [`DocId`](crate::types::DocId).
+/// compared with [`f32::total_cmp`], and ties fall back to lowest [`DocId`](crate::dedup::DocId).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HighestQuality;
 
@@ -116,7 +39,7 @@ impl WinnerPolicy for HighestQuality {
 }
 
 /// Prefers the document with the largest `byte_len`, breaking ties by lowest
-/// [`DocId`](crate::types::DocId).
+/// [`DocId`](crate::dedup::DocId).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LongestDoc;
 
@@ -131,7 +54,7 @@ impl WinnerPolicy for LongestDoc {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BuiltInPolicy {
-    /// Keep the document with the lowest [`DocId`](crate::types::DocId).
+    /// Keep the document with the lowest [`DocId`](crate::dedup::DocId).
     #[default]
     LowestId,
     /// Keep the document with the highest quality score.
@@ -153,8 +76,9 @@ impl WinnerPolicy for BuiltInPolicy {
 
 #[cfg(test)]
 mod tests {
-    use super::{BuiltInPolicy, HighestQuality, LongestDoc, LowestId, WinnerPolicy};
-    use crate::types::{DocId, DocMeta};
+    use super::{BuiltInPolicy, HighestQuality, LongestDoc, LowestId};
+    use crate::dedup::{DocId, DocMeta};
+    use crate::policy::WinnerPolicy;
 
     #[test]
     fn lowest_id_selects_smallest_doc_id() {
@@ -174,7 +98,6 @@ mod tests {
         let c = DocMeta::new(DocId(3), 25).with_quality_score(0.90);
         let d = DocMeta::new(DocId(1), 200).with_quality_score(0.90);
 
-        // Permuting input order must yield the exact same winner (DocId(1)).
         let order_1 = [a, b, c, d];
         let order_2 = [d, c, b, a];
         let order_3 = [b, d, a, c];
