@@ -6,7 +6,7 @@
 
 pub use corpus_dedup_core as core;
 pub use corpus_dedup_core::{
-    DedupDecision, DedupError, DedupTier, Deduplicator, DocId, DocMeta, DocRecord, Result,
-    WinnerPolicy,
+    BuiltInPolicy, DedupDecision, DedupError, DedupTier, Deduplicator, DocId, DocMeta, DocRecord,
+    HighestQuality, LongestDoc, LowestId, Result, WinnerPolicy,
 };
 pub use decontam_norm;

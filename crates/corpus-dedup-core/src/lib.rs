@@ -11,4 +11,4 @@ pub use dedup::{
     validate_doc_batch, DedupDecision, DedupTier, Deduplicator, DocId, DocMeta, DocRecord,
 };
 pub use error::{DedupError, Result};
-pub use policy::WinnerPolicy;
+pub use policy::{BuiltInPolicy, HighestQuality, LongestDoc, LowestId, WinnerPolicy};
