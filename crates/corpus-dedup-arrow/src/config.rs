@@ -11,7 +11,11 @@ pub struct OutputColumnNames {
     pub cluster_id: String,
     /// Nullable `UInt64` winning representative `DocId` column.
     pub duplicate_of: String,
-    /// Nullable `Float32` D4 cluster-density sampling weight column.
+    /// Nullable `Float32` D4 cluster-density sampling weight column (`(0.0, 1.0]` for surviving
+    /// representatives, `0.0` for duplicates, `null` when semantic weighting is not run).
+    ///
+    /// Reference: [D4: Improving LLM Pretraining via Document De-Duplication and Diversification
+    /// (Tirumala et al., NeurIPS 2023)](https://arxiv.org/abs/2308.12284).
     pub d4_weight: String,
 }
 
@@ -39,7 +43,9 @@ pub struct ArrowConfig {
     pub doc_id_column: Option<String>,
     /// Optional quality score column name (`Float32` or `Float64`, nullable).
     pub quality_column: Option<String>,
-    /// Whether to append the nullable `Float32` D4 weight column (default `true`).
+    /// Whether to append the nullable `Float32` D4 diversity reweighting column (default `true`).
+    ///
+    /// See [D4 (Tirumala et al., 2023)](https://arxiv.org/abs/2308.12284).
     pub include_d4_weight: bool,
     /// Names of appended non-destructive output tagging columns.
     pub output_columns: OutputColumnNames,

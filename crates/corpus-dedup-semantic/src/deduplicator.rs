@@ -1,4 +1,8 @@
 //! Tier 3 semantic deduplicator (spherical K-Means + intra-cluster cosine dedup + D4 weights).
+//!
+//! Inspired by:
+//! - [SemDeDup (Abbas et al., 2023)](https://arxiv.org/abs/2303.09540)
+//! - [D4 (Tirumala et al., NeurIPS 2023)](https://arxiv.org/abs/2308.12284)
 
 use std::cmp::Ordering;
 

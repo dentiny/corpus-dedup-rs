@@ -1,4 +1,10 @@
 //! D4 (Document Deduplication & Diversification) cluster-density sampling weights.
+//!
+//! Reference:
+//! - [D4: Improving LLM Pretraining via Document De-Duplication and Diversification
+//!   (Tirumala et al., NeurIPS 2023)](https://arxiv.org/abs/2308.12284)
+//! - [SemDeDup: Data-efficient learning at web-scale through semantic deduplication
+//!   (Abbas et al., 2023)](https://arxiv.org/abs/2303.09540)
 
 /// Computes the D4 inverse-density reweighting factor for a surviving representative
 /// belonging to a semantic macro-cluster of size `cluster_size`.

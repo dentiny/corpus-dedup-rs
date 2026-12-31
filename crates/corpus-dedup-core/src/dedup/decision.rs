@@ -51,7 +51,11 @@ pub struct DedupDecision {
     pub cluster_id: u64,
     /// Surviving representative `DocId` when `is_duplicate == true`; `None` otherwise.
     pub duplicate_of: Option<DocId>,
-    /// Optional D4 cluster-density reweighting factor for downstream sampling.
+    /// Optional D4 cluster-density reweighting factor for downstream sampling (`(0.0, 1.0]` for
+    /// surviving representatives, `0.0` for duplicates, `None` when semantic weighting is disabled).
+    ///
+    /// Reference: [D4: Improving LLM Pretraining via Document De-Duplication and Diversification
+    /// (Tirumala et al., NeurIPS 2023)](https://arxiv.org/abs/2308.12284).
     pub d4_weight: Option<f32>,
 }
 
