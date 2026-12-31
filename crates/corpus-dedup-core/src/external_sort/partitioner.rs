@@ -2,8 +2,6 @@
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
-use std::fs::{File, OpenOptions};
-use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
@@ -12,6 +10,8 @@ use crate::error::Result;
 
 use super::codec::FixedRecord;
 use super::config::{SpillConfig, SpillStats};
+use super::reader::SpillReader;
+use super::writer::SpillWriter;
 
 /// Minimum number of records staged per flush even under tiny test memory budgets.
 const MIN_BUFFER_RECORDS: usize = 16;
@@ -21,12 +21,12 @@ const MIN_BUFFER_RECORDS: usize = 16;
 /// # Design
 /// 1. **Bounded staging & single-FD flush**: Records accumulate in an in-memory buffer capped
 ///    by `memory_budget_bytes`. When full, the buffer is sorted by `(partition_id, record)`
-///    and flushed sequentially one partition file at a time—holding at most **one open shard
-///    file descriptor** during writes to avoid `EMFILE` on macOS/Linux regardless of `P`.
+///    and flushed sequentially one partition file at a time via [`SpillWriter`]—holding at
+///    most **one open shard file descriptor** during writes to avoid `EMFILE` regardless of `P`.
 /// 2. **Per-partition bounded sort / k-way merge**: During [`Self::finish_sorted`], each
-///    non-empty partition is loaded and sorted in memory when it fits within
-///    `memory_budget_bytes`; if a skewed partition exceeds the budget, it is transparently
-///    split into sorted runs and streamed through a k-way min-heap merge.
+///    non-empty partition is loaded via [`SpillReader`] and sorted in memory when it fits
+///    within `memory_budget_bytes`; if a skewed partition exceeds the budget, it is
+///    transparently split into sorted runs and streamed through a k-way min-heap merge.
 /// 3. **Automatic cleanup**: All temporary files live inside a [`TempDir`] removed on drop.
 pub struct ExternalBucketSorter<R: FixedRecord> {
     config: SpillConfig,
@@ -121,7 +121,7 @@ impl<R: FixedRecord> ExternalBucketSorter<R> {
             let part_path = partition_file_path(&dir_path, part_id);
 
             if count <= self.max_buffer_records {
-                let mut records = read_all_records::<R>(&part_path, count)?;
+                let mut records = SpillReader::<R>::read_all(&part_path, count)?;
                 records.sort_unstable();
                 for record in records {
                     on_record(record)?;
@@ -181,7 +181,6 @@ impl<R: FixedRecord> ExternalBucketSorter<R> {
             pa.cmp(&pb).then_with(|| a.cmp(b))
         });
 
-        let mut encode_buf = vec![0_u8; R::BYTE_LEN];
         let mut idx = 0_usize;
         while idx < self.buffer.len() {
             let part_id = self.partition_of(&self.buffer[idx]);
@@ -192,16 +191,9 @@ impl<R: FixedRecord> ExternalBucketSorter<R> {
             }
 
             let part_path = partition_file_path(&dir_path, part_id);
-            let file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&part_path)?;
-            let mut writer = BufWriter::new(file);
-            for record in &self.buffer[start..idx] {
-                record.encode(&mut encode_buf);
-                writer.write_all(&encode_buf)?;
-            }
-            writer.flush()?;
+            let mut writer = SpillWriter::<R>::append(&part_path)?;
+            writer.write_slice(&self.buffer[start..idx])?;
+            writer.finish()?;
             self.partition_counts[part_id] += idx - start;
         }
 
@@ -221,24 +213,21 @@ impl<R: FixedRecord> ExternalBucketSorter<R> {
     where
         F: FnMut(R) -> Result<()>,
     {
-        let mut reader = BufReader::new(File::open(part_path)?);
+        let mut reader = SpillReader::<R>::open(part_path)?;
         let mut run_paths: Vec<PathBuf> = Vec::new();
         let mut chunk = Vec::with_capacity(self.max_buffer_records);
-        let mut raw_buf = vec![0_u8; R::BYTE_LEN];
 
         let mut remaining = total_count;
         while remaining > 0 {
             let take = remaining.min(self.max_buffer_records);
-            chunk.clear();
-            for _ in 0..take {
-                reader.read_exact(&mut raw_buf)?;
-                chunk.push(R::decode(&raw_buf));
-            }
+            reader.read_exact_into(take, &mut chunk)?;
             chunk.sort_unstable();
 
             let run_idx = run_paths.len();
             let run_path = dir_path.join(format!("part_{part_id:04}_run_{run_idx:04}.bin"));
-            write_all_records(&run_path, &chunk, &mut raw_buf)?;
+            let mut run_writer = SpillWriter::<R>::create(&run_path)?;
+            run_writer.write_slice(&chunk)?;
+            run_writer.finish()?;
             run_paths.push(run_path);
             remaining -= take;
         }
@@ -246,12 +235,12 @@ impl<R: FixedRecord> ExternalBucketSorter<R> {
         drop(chunk);
 
         // K-way streaming merge across sorted run files using a min-heap.
-        let mut readers: Vec<BufReader<File>> = Vec::with_capacity(run_paths.len());
+        let mut readers: Vec<SpillReader<R>> = Vec::with_capacity(run_paths.len());
         let mut heap: BinaryHeap<Reverse<(R, usize)>> = BinaryHeap::with_capacity(run_paths.len());
 
         for (run_idx, run_path) in run_paths.iter().enumerate() {
-            let mut r = BufReader::new(File::open(run_path)?);
-            if let Some(first) = read_one_record::<R>(&mut r, &mut raw_buf)? {
+            let mut r = SpillReader::<R>::open(run_path)?;
+            if let Some(first) = r.read_next()? {
                 heap.push(Reverse((first, run_idx)));
             }
             readers.push(r);
@@ -259,7 +248,7 @@ impl<R: FixedRecord> ExternalBucketSorter<R> {
 
         while let Some(Reverse((record, run_idx))) = heap.pop() {
             on_record(record)?;
-            if let Some(next) = read_one_record::<R>(&mut readers[run_idx], &mut raw_buf)? {
+            if let Some(next) = readers[run_idx].read_next()? {
                 heap.push(Reverse((next, run_idx)));
             }
         }
@@ -276,53 +265,6 @@ impl<R: FixedRecord> ExternalBucketSorter<R> {
 #[inline]
 fn partition_file_path(dir: &Path, part_id: usize) -> PathBuf {
     dir.join(format!("part_{part_id:04}.bin"))
-}
-
-fn read_all_records<R: FixedRecord>(path: &Path, count: usize) -> Result<Vec<R>> {
-    let mut reader = BufReader::new(File::open(path)?);
-    let mut records = Vec::with_capacity(count);
-    let mut raw = vec![0_u8; R::BYTE_LEN];
-    for _ in 0..count {
-        reader.read_exact(&mut raw)?;
-        records.push(R::decode(&raw));
-    }
-    Ok(records)
-}
-
-fn write_all_records<R: FixedRecord>(
-    path: &Path,
-    records: &[R],
-    encode_buf: &mut [u8],
-) -> Result<()> {
-    let mut writer = BufWriter::new(File::create(path)?);
-    for record in records {
-        record.encode(encode_buf);
-        writer.write_all(encode_buf)?;
-    }
-    writer.flush()?;
-    Ok(())
-}
-
-fn read_one_record<R: FixedRecord>(
-    reader: &mut BufReader<File>,
-    buf: &mut [u8],
-) -> Result<Option<R>> {
-    let mut read = 0_usize;
-    while read < buf.len() {
-        let n = reader.read(&mut buf[read..])?;
-        if n == 0 {
-            if read == 0 {
-                return Ok(None);
-            }
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "truncated external sort record",
-            )
-            .into());
-        }
-        read += n;
-    }
-    Ok(Some(R::decode(buf)))
 }
 
 #[cfg(test)]

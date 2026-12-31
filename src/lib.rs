@@ -8,7 +8,7 @@ pub use corpus_dedup_core as core;
 pub use corpus_dedup_core::{
     BuiltInPolicy, DedupDecision, DedupError, DedupTier, Deduplicator, DocId, DocMeta, DocRecord,
     ExternalBucketSorter, FixedRecord, HighestQuality, LongestDoc, LowestId, Result, SpillConfig,
-    SpillStats, WinnerPolicy,
+    SpillReader, SpillStats, SpillWriter, WinnerPolicy,
 };
 pub use corpus_dedup_exact as exact;
 pub use corpus_dedup_exact::{ExactConfig, ExactDeduplicator, HashAlgorithm, NormalizationMode};

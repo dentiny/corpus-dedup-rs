@@ -12,5 +12,7 @@ pub use dedup::{
     validate_doc_batch, DedupDecision, DedupTier, Deduplicator, DocId, DocMeta, DocRecord,
 };
 pub use error::{DedupError, Result};
-pub use external_sort::{ExternalBucketSorter, FixedRecord, SpillConfig, SpillStats};
+pub use external_sort::{
+    ExternalBucketSorter, FixedRecord, SpillConfig, SpillReader, SpillStats, SpillWriter,
+};
 pub use policy::{BuiltInPolicy, HighestQuality, LongestDoc, LowestId, WinnerPolicy};
