@@ -15,3 +15,6 @@ decontam-norm.workspace = true
 rayon.workspace = true
 serde.workspace = true
 xxhash-rust.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

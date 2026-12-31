@@ -1,14 +1,15 @@
 //! End-to-end configuration for Tier 2 fuzzy deduplication.
 
-use corpus_dedup_core::{DedupError, Result};
+use corpus_dedup_core::{DedupError, Result, SpillConfig};
 use serde::{Deserialize, Serialize};
 
 use crate::lsh::LshConfig;
 use crate::minhash::MinHashConfig;
 
-/// Configuration combining MinHash sketching, LSH banding, parallelism, and optional
-/// non-transitive rescue for [`FuzzyDeduplicator`](crate::FuzzyDeduplicator).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// Configuration combining MinHash sketching, LSH banding, parallelism, optional
+/// non-transitive rescue, and optional NVMe out-of-core spilling for
+/// [`FuzzyDeduplicator`](crate::FuzzyDeduplicator).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FuzzyConfig {
     /// MinHash sketching parameters (signature length, seed, shingling, Universal vs. OPH).
     pub minhash: MinHashConfig,
@@ -22,6 +23,8 @@ pub struct FuzzyConfig {
     pub non_transitive_rescue_threshold: Option<f64>,
     /// Minimum batch size before parallelizing sketching, sorting, and lock-free DSU via Rayon.
     pub parallel_threshold: usize,
+    /// Optional NVMe out-of-core external bucket sorter configuration for bounded-RAM scaling.
+    pub spill: Option<SpillConfig>,
 }
 
 impl Default for FuzzyConfig {
@@ -31,6 +34,7 @@ impl Default for FuzzyConfig {
             lsh: LshConfig::default(),
             non_transitive_rescue_threshold: None,
             parallel_threshold: 1024,
+            spill: None,
         }
     }
 }
@@ -57,29 +61,36 @@ impl FuzzyConfig {
 
     /// Replaces the MinHash configuration.
     #[inline]
-    pub const fn with_minhash(mut self, minhash: MinHashConfig) -> Self {
+    pub fn with_minhash(mut self, minhash: MinHashConfig) -> Self {
         self.minhash = minhash;
         self
     }
 
     /// Replaces the LSH configuration.
     #[inline]
-    pub const fn with_lsh(mut self, lsh: LshConfig) -> Self {
+    pub fn with_lsh(mut self, lsh: LshConfig) -> Self {
         self.lsh = lsh;
         self
     }
 
     /// Enables non-transitive rescue with the given minimum estimated Jaccard threshold.
     #[inline]
-    pub const fn with_non_transitive_rescue(mut self, min_jaccard: f64) -> Self {
+    pub fn with_non_transitive_rescue(mut self, min_jaccard: f64) -> Self {
         self.non_transitive_rescue_threshold = Some(min_jaccard);
         self
     }
 
     /// Sets the batch size threshold for parallel Rayon execution.
     #[inline]
-    pub const fn with_parallel_threshold(mut self, parallel_threshold: usize) -> Self {
+    pub fn with_parallel_threshold(mut self, parallel_threshold: usize) -> Self {
         self.parallel_threshold = parallel_threshold;
+        self
+    }
+
+    /// Enables bounded-RAM NVMe out-of-core bucket sorting using `spill`.
+    #[inline]
+    pub fn with_spill(mut self, spill: SpillConfig) -> Self {
+        self.spill = Some(spill);
         self
     }
 
@@ -100,6 +111,9 @@ impl FuzzyConfig {
                     "non_transitive_rescue_threshold must be finite and in [0, 1], got {t}"
                 )));
             }
+        }
+        if let Some(ref spill) = self.spill {
+            spill.validate()?;
         }
         Ok(())
     }

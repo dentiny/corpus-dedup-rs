@@ -7,7 +7,8 @@
 pub use corpus_dedup_core as core;
 pub use corpus_dedup_core::{
     BuiltInPolicy, DedupDecision, DedupError, DedupTier, Deduplicator, DocId, DocMeta, DocRecord,
-    HighestQuality, LongestDoc, LowestId, Result, WinnerPolicy,
+    ExternalBucketSorter, FixedRecord, HighestQuality, LongestDoc, LowestId, Result, SpillConfig,
+    SpillReader, SpillStats, SpillWriter, WinnerPolicy,
 };
 pub use corpus_dedup_exact as exact;
 pub use corpus_dedup_exact::{ExactConfig, ExactDeduplicator, HashAlgorithm, NormalizationMode};
@@ -16,5 +17,6 @@ pub use corpus_dedup_fuzzy::{
     BandEntry, BandKey, CandidateEdge, EmissionStats, FuzzyConfig, FuzzyDeduplicator,
     HotBucketPolicy, LshConfig, MersenneMinHasher, MinHashAlgorithm, MinHashConfig,
     MinHashSignature, MinHasher, OphMinHasher, ParallelDsu, SerialDsu, ShingleMode,
+    StreamingStarEmitter,
 };
 pub use decontam_norm;
