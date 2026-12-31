@@ -333,6 +333,7 @@ dependencies = [
  "corpus-dedup-fuzzy",
  "corpus-dedup-semantic",
  "decontam-norm",
+ "rayon",
  "serde",
  "serde_json",
  "tempfile",
