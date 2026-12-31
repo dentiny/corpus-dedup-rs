@@ -49,3 +49,4 @@ corpus-dedup-exact.workspace = true
 corpus-dedup-fuzzy.workspace = true
 corpus-dedup-semantic.workspace = true
 decontam-norm.workspace = true
+serde.workspace = true

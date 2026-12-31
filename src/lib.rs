@@ -4,6 +4,8 @@
 //! spanning exact hashing, fuzzy MinHash + LSH with bounded-memory external partitioning,
 //! and semantic embedding deduplication.
 
+pub mod pipeline;
+
 pub use corpus_dedup_core as core;
 pub use corpus_dedup_core::{
     BuiltInPolicy, DedupDecision, DedupError, DedupTier, Deduplicator, DocId, DocMeta, DocRecord,
@@ -25,3 +27,4 @@ pub use corpus_dedup_semantic::{
     KMeansResult, SemanticConfig, SemanticDeduplicator,
 };
 pub use decontam_norm;
+pub use pipeline::{DedupPipeline, PipelineConfig, PipelineOutput, PipelineStats};

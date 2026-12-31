@@ -96,6 +96,7 @@ dependencies = [
  "corpus-dedup-fuzzy",
  "corpus-dedup-semantic",
  "decontam-norm",
+ "serde",
 ]
 
 [[package]]
