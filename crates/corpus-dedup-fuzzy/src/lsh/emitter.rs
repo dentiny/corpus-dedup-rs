@@ -2,7 +2,7 @@
 
 use rayon::prelude::*;
 
-use super::band::BandEntry;
+use super::band::{BandEntry, BandKey};
 use super::config::{HotBucketPolicy, LshConfig};
 
 /// Undirected candidate duplicate edge between two dense document indices (`u < v`).
@@ -39,6 +39,93 @@ pub struct EmissionStats {
     pub edges_emitted: usize,
 }
 
+/// Streaming star-graph edge emitter that consumes sorted [`BandEntry`] records one by one
+/// (ideal for out-of-core partition streaming without materializing full buckets in RAM).
+pub struct StreamingStarEmitter<F: FnMut(CandidateEdge)> {
+    config: LshConfig,
+    on_edge: F,
+    current_key: Option<BandKey>,
+    bucket_docs: Vec<u32>,
+    last_doc: Option<u32>,
+    overflowed: bool,
+    stats: EmissionStats,
+}
+
+impl<F: FnMut(CandidateEdge)> StreamingStarEmitter<F> {
+    /// Creates a new streaming emitter configured by `config`.
+    pub fn new(config: LshConfig, on_edge: F) -> Self {
+        Self {
+            config,
+            on_edge,
+            current_key: None,
+            bucket_docs: Vec::new(),
+            last_doc: None,
+            overflowed: false,
+            stats: EmissionStats::default(),
+        }
+    }
+
+    /// Feeds the next sorted [`BandEntry`] into the emitter.
+    pub fn push(&mut self, entry: BandEntry) {
+        let key = entry.key();
+        if self.current_key != Some(key) {
+            self.flush_current_bucket();
+            self.current_key = Some(key);
+            self.last_doc = None;
+            self.overflowed = false;
+        }
+
+        if self.last_doc == Some(entry.doc_index) {
+            return;
+        }
+        self.last_doc = Some(entry.doc_index);
+
+        match self.config.max_bucket_size {
+            Some(cap) if self.bucket_docs.len() >= cap => {
+                self.overflowed = true;
+            }
+            _ => {
+                self.bucket_docs.push(entry.doc_index);
+            }
+        }
+    }
+
+    /// Flushes the final buffered bucket and returns accumulated [`EmissionStats`].
+    pub fn finish(mut self) -> EmissionStats {
+        self.flush_current_bucket();
+        self.stats
+    }
+
+    fn flush_current_bucket(&mut self) {
+        if self.current_key.is_none() {
+            return;
+        }
+        self.stats.buckets_visited += 1;
+
+        if self.overflowed {
+            match self.config.hot_bucket_policy {
+                HotBucketPolicy::Skip => {
+                    self.stats.hot_buckets_skipped += 1;
+                    self.bucket_docs.clear();
+                    return;
+                }
+                HotBucketPolicy::Truncate => {
+                    self.stats.hot_buckets_capped += 1;
+                }
+            }
+        }
+
+        if self.bucket_docs.len() >= 2 {
+            let hub = self.bucket_docs[0];
+            for &doc in &self.bucket_docs[1..] {
+                (self.on_edge)(CandidateEdge::new(hub, doc));
+                self.stats.edges_emitted += 1;
+            }
+        }
+        self.bucket_docs.clear();
+    }
+}
+
 /// Streams star-graph candidate edges `(min_id, other_id)` from `entries` that are already
 /// sorted in ascending `(band_id, bucket_hash, doc_index)` order.
 ///
@@ -48,65 +135,13 @@ pub struct EmissionStats {
 pub fn emit_star_edges_from_sorted(
     entries: &[BandEntry],
     config: &LshConfig,
-    mut on_edge: impl FnMut(CandidateEdge),
+    on_edge: impl FnMut(CandidateEdge),
 ) -> EmissionStats {
-    let mut stats = EmissionStats::default();
-    let mut idx = 0_usize;
-
-    while idx < entries.len() {
-        let key = entries[idx].key();
-        let start = idx;
-        idx += 1;
-        while idx < entries.len() && entries[idx].key() == key {
-            idx += 1;
-        }
-
-        stats.buckets_visited += 1;
-        let run = &entries[start..idx];
-        if run.len() < 2 {
-            continue;
-        }
-
-        // Count distinct doc indices in this sorted run (defensive against duplicate entries).
-        let distinct_len = count_distinct_sorted(run);
-        if distinct_len < 2 {
-            continue;
-        }
-
-        let limit = match config.max_bucket_size {
-            Some(cap) if distinct_len > cap => match config.hot_bucket_policy {
-                HotBucketPolicy::Skip => {
-                    stats.hot_buckets_skipped += 1;
-                    continue;
-                }
-                HotBucketPolicy::Truncate => {
-                    stats.hot_buckets_capped += 1;
-                    cap
-                }
-            },
-            _ => distinct_len,
-        };
-
-        let hub = run[0].doc_index;
-        let mut prev = hub;
-        let mut emitted_members = 1_usize;
-
-        for entry in &run[1..] {
-            if emitted_members >= limit {
-                break;
-            }
-            let doc = entry.doc_index;
-            if doc == prev {
-                continue;
-            }
-            prev = doc;
-            emitted_members += 1;
-            on_edge(CandidateEdge::new(hub, doc));
-            stats.edges_emitted += 1;
-        }
+    let mut emitter = StreamingStarEmitter::new(*config, on_edge);
+    for &entry in entries {
+        emitter.push(entry);
     }
-
-    stats
+    emitter.finish()
 }
 
 /// Sorts `entries` in-place by `(band_id, bucket_hash, doc_index)` and collects all
@@ -125,22 +160,6 @@ pub fn emit_star_edges(
     let mut edges = Vec::new();
     let stats = emit_star_edges_from_sorted(entries, config, |edge| edges.push(edge));
     (edges, stats)
-}
-
-#[inline]
-fn count_distinct_sorted(run: &[BandEntry]) -> usize {
-    if run.is_empty() {
-        return 0;
-    }
-    let mut count = 1_usize;
-    let mut prev = run[0].doc_index;
-    for entry in &run[1..] {
-        if entry.doc_index != prev {
-            count += 1;
-            prev = entry.doc_index;
-        }
-    }
-    count
 }
 
 #[cfg(test)]

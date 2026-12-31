@@ -1,15 +1,50 @@
-//! Tier 1 exact deduplicator implementation with Rayon parallel hashing and winner election.
+//! Tier 1 exact deduplicator implementation with Rayon parallel hashing, winner election,
+//! and optional NVMe out-of-core external bucket sorting.
 
 use std::collections::HashMap;
 
 use corpus_dedup_core::{
-    validate_doc_batch, BuiltInPolicy, DedupDecision, DedupTier, Deduplicator, DocRecord, Result,
-    WinnerPolicy,
+    validate_doc_batch, BuiltInPolicy, DedupDecision, DedupError, DedupTier, Deduplicator,
+    DocRecord, ExternalBucketSorter, FixedRecord, Result, SpillConfig, WinnerPolicy,
 };
 use rayon::prelude::*;
 
 use crate::config::ExactConfig;
 use crate::hasher::hash_document_128;
+
+/// Compact 20-byte sortable record used when exact deduplication spills to NVMe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ExactRecord {
+    digest: u128,
+    doc_index: u32,
+}
+
+impl FixedRecord for ExactRecord {
+    const BYTE_LEN: usize = 20;
+
+    #[inline]
+    fn partition_hash(&self) -> u64 {
+        ((self.digest >> 64) as u64) ^ (self.digest as u64)
+    }
+
+    #[inline]
+    fn encode(&self, dst: &mut [u8]) {
+        dst[0..16].copy_from_slice(&self.digest.to_le_bytes());
+        dst[16..20].copy_from_slice(&self.doc_index.to_le_bytes());
+    }
+
+    #[inline]
+    fn decode(src: &[u8]) -> Self {
+        let mut d = [0_u8; 16];
+        let mut i = [0_u8; 4];
+        d.copy_from_slice(&src[0..16]);
+        i.copy_from_slice(&src[16..20]);
+        Self {
+            digest: u128::from_le_bytes(d),
+            doc_index: u32::from_le_bytes(i),
+        }
+    }
+}
 
 /// Tier 1 exact deduplicator backed by 128-bit digests (`XXH3-128` or `BLAKE3`).
 ///
@@ -70,23 +105,8 @@ impl<P: WinnerPolicy> ExactDeduplicator<P> {
                 .collect()
         }
     }
-}
 
-impl<P: WinnerPolicy> Deduplicator for ExactDeduplicator<P> {
-    fn name(&self) -> &'static str {
-        "exact"
-    }
-
-    fn tier(&self) -> Option<DedupTier> {
-        Some(DedupTier::Exact)
-    }
-
-    fn deduplicate(&self, docs: &[DocRecord<'_>]) -> Result<Vec<DedupDecision>> {
-        validate_doc_batch(docs)?;
-        if docs.is_empty() {
-            return Ok(Vec::new());
-        }
-
+    fn deduplicate_in_memory(&self, docs: &[DocRecord<'_>]) -> Vec<DedupDecision> {
         let digests = self.compute_digests(docs);
 
         // Pass 1: elect the unique winning index for each 128-bit digest without
@@ -123,7 +143,100 @@ impl<P: WinnerPolicy> Deduplicator for ExactDeduplicator<P> {
             decisions.push(decision);
         }
 
+        decisions
+    }
+
+    fn deduplicate_out_of_core(
+        &self,
+        docs: &[DocRecord<'_>],
+        spill_config: &SpillConfig,
+    ) -> Result<Vec<DedupDecision>> {
+        if docs.len() > u32::MAX as usize {
+            return Err(DedupError::CapacityExceeded {
+                count: docs.len(),
+                max: u32::MAX as usize,
+            });
+        }
+
+        let mut sorter = ExternalBucketSorter::<ExactRecord>::new(spill_config.clone())?;
+        let chunk_size = sorter.max_buffer_records().max(16);
+
+        for (chunk_idx, chunk) in docs.chunks(chunk_size).enumerate() {
+            let base = chunk_idx * chunk_size;
+            let digests = self.compute_digests(chunk);
+            for (offset, digest) in digests.into_iter().enumerate() {
+                sorter.push(ExactRecord {
+                    digest,
+                    doc_index: (base + offset) as u32,
+                })?;
+            }
+        }
+
+        let mut decisions: Vec<DedupDecision> = docs
+            .iter()
+            .map(|doc| DedupDecision::unique(doc.meta.id))
+            .collect();
+
+        let mut current_digest: Option<u128> = None;
+        let mut group_indices: Vec<usize> = Vec::new();
+        let policy = &self.policy;
+
+        let flush_group = |indices: &mut Vec<usize>, decisions: &mut [DedupDecision]| {
+            if indices.len() >= 2 {
+                let mut winner_idx = indices[0];
+                for &cand in &indices[1..] {
+                    if policy.is_better(&docs[cand].meta, &docs[winner_idx].meta) {
+                        winner_idx = cand;
+                    }
+                }
+                let winner_id = docs[winner_idx].meta.id;
+                let cluster_id = winner_id.as_u64();
+                for &idx in indices.iter() {
+                    let doc_id = docs[idx].meta.id;
+                    decisions[idx] = if idx == winner_idx {
+                        DedupDecision::representative(doc_id, cluster_id)
+                    } else {
+                        DedupDecision::duplicate(doc_id, DedupTier::Exact, cluster_id, winner_id)
+                    };
+                }
+            }
+            indices.clear();
+        };
+
+        sorter.finish_sorted(|rec| {
+            if current_digest != Some(rec.digest) {
+                flush_group(&mut group_indices, &mut decisions);
+                current_digest = Some(rec.digest);
+            }
+            group_indices.push(rec.doc_index as usize);
+            Ok(())
+        })?;
+        flush_group(&mut group_indices, &mut decisions);
+
         Ok(decisions)
+    }
+}
+
+impl<P: WinnerPolicy> Deduplicator for ExactDeduplicator<P> {
+    fn name(&self) -> &'static str {
+        "exact"
+    }
+
+    fn tier(&self) -> Option<DedupTier> {
+        Some(DedupTier::Exact)
+    }
+
+    fn deduplicate(&self, docs: &[DocRecord<'_>]) -> Result<Vec<DedupDecision>> {
+        self.config.validate()?;
+        validate_doc_batch(docs)?;
+        if docs.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        match self.config.spill.as_ref() {
+            Some(spill) => self.deduplicate_out_of_core(docs, spill),
+            None => Ok(self.deduplicate_in_memory(docs)),
+        }
     }
 }
 
@@ -131,7 +244,7 @@ impl<P: WinnerPolicy> Deduplicator for ExactDeduplicator<P> {
 mod tests {
     use corpus_dedup_core::{
         BuiltInPolicy, DedupError, DedupTier, Deduplicator, DocId, DocRecord, HighestQuality,
-        LongestDoc, LowestId,
+        LongestDoc, LowestId, SpillConfig,
     };
 
     use super::ExactDeduplicator;
@@ -249,6 +362,46 @@ mod tests {
         let seq_out = seq.deduplicate(&docs).expect("seq dedup");
         let par_out = par.deduplicate(&docs).expect("par dedup");
         assert_eq!(seq_out, par_out);
+    }
+
+    #[test]
+    fn out_of_core_spill_mode_matches_in_memory_byte_for_byte() {
+        let spill_root = tempfile::tempdir().expect("temp spill root");
+        let texts: Vec<String> = (0..300)
+            .map(|i| {
+                let bucket = i % 41;
+                if i % 2 == 0 {
+                    format!("  Repeated Web Page #{bucket}!!  ")
+                } else {
+                    format!("repeated web page {bucket}")
+                }
+            })
+            .collect();
+        let docs: Vec<DocRecord<'_>> = texts
+            .iter()
+            .enumerate()
+            .map(|(i, text)| {
+                DocRecord::from_text(DocId(1000 - i as u64), text)
+                    .with_quality_score((i % 13) as f32 * 0.07)
+            })
+            .collect();
+
+        let spill = SpillConfig::with_memory_budget_bytes(320)
+            .with_num_partitions(8)
+            .with_spill_dir(spill_root.path());
+
+        for policy in [
+            BuiltInPolicy::LowestId,
+            BuiltInPolicy::HighestQuality,
+            BuiltInPolicy::LongestDoc,
+        ] {
+            let mem = ExactDeduplicator::new(ExactConfig::new(), policy);
+            let ooc = ExactDeduplicator::new(ExactConfig::new().with_spill(spill.clone()), policy);
+
+            let mem_out = mem.deduplicate(&docs).expect("in-memory exact");
+            let ooc_out = ooc.deduplicate(&docs).expect("out-of-core exact");
+            assert_eq!(mem_out, ooc_out);
+        }
     }
 
     #[test]

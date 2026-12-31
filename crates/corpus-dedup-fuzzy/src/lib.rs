@@ -13,7 +13,7 @@ pub use deduplicator::FuzzyDeduplicator;
 pub use dsu::{ParallelDsu, SerialDsu};
 pub use lsh::{
     emit_signature_bands, emit_star_edges, emit_star_edges_from_sorted, hash_band, BandEntry,
-    BandKey, CandidateEdge, EmissionStats, HotBucketPolicy, LshConfig,
+    BandKey, CandidateEdge, EmissionStats, HotBucketPolicy, LshConfig, StreamingStarEmitter,
 };
 pub use minhash::{
     MersenneMinHasher, MinHashAlgorithm, MinHashConfig, MinHashSignature, MinHasher, OphMinHasher,

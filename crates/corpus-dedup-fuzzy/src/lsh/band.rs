@@ -1,6 +1,6 @@
 //! LSH band hashing and compact sortable `(band_id, bucket_hash, doc_index)` records.
 
-use corpus_dedup_core::{DedupError, Result};
+use corpus_dedup_core::{DedupError, FixedRecord, Result};
 use serde::{Deserialize, Serialize};
 use xxhash_rust::xxh3::xxh3_64_with_seed;
 
@@ -49,6 +49,37 @@ impl BandEntry {
         BandKey {
             band_id: self.band_id,
             bucket_hash: self.bucket_hash,
+        }
+    }
+}
+
+impl FixedRecord for BandEntry {
+    const BYTE_LEN: usize = 14;
+
+    #[inline]
+    fn partition_hash(&self) -> u64 {
+        self.bucket_hash
+    }
+
+    #[inline]
+    fn encode(&self, dst: &mut [u8]) {
+        dst[0..2].copy_from_slice(&self.band_id.to_le_bytes());
+        dst[2..10].copy_from_slice(&self.bucket_hash.to_le_bytes());
+        dst[10..14].copy_from_slice(&self.doc_index.to_le_bytes());
+    }
+
+    #[inline]
+    fn decode(src: &[u8]) -> Self {
+        let mut band = [0_u8; 2];
+        let mut hash = [0_u8; 8];
+        let mut doc = [0_u8; 4];
+        band.copy_from_slice(&src[0..2]);
+        hash.copy_from_slice(&src[2..10]);
+        doc.copy_from_slice(&src[10..14]);
+        Self {
+            band_id: u16::from_le_bytes(band),
+            bucket_hash: u64::from_le_bytes(hash),
+            doc_index: u32::from_le_bytes(doc),
         }
     }
 }

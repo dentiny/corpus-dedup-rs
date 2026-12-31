@@ -5,10 +5,12 @@
 
 pub mod dedup;
 pub mod error;
+pub mod external_sort;
 pub mod policy;
 
 pub use dedup::{
     validate_doc_batch, DedupDecision, DedupTier, Deduplicator, DocId, DocMeta, DocRecord,
 };
 pub use error::{DedupError, Result};
+pub use external_sort::{ExternalBucketSorter, FixedRecord, SpillConfig, SpillStats};
 pub use policy::{BuiltInPolicy, HighestQuality, LongestDoc, LowestId, WinnerPolicy};

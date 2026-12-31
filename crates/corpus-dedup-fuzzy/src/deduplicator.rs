@@ -1,19 +1,27 @@
 //! Tier 2 fuzzy deduplicator combining MinHash, LSH star-graph emission, lock-free DSU,
-//! winner election, and optional non-transitive rescue.
+//! winner election, optional non-transitive rescue, and optional NVMe out-of-core spilling.
 
 use std::collections::HashMap;
 
 use corpus_dedup_core::{
     validate_doc_batch, BuiltInPolicy, DedupDecision, DedupError, DedupTier, Deduplicator,
-    DocRecord, Result, WinnerPolicy,
+    DocRecord, ExternalBucketSorter, Result, SpillConfig, WinnerPolicy,
 };
 use rayon::prelude::*;
 
 use crate::config::FuzzyConfig;
 use crate::dsu::{ParallelDsu, SerialDsu};
-use crate::lsh::{emit_signature_bands, emit_star_edges_from_sorted, BandEntry, CandidateEdge};
+use crate::lsh::{
+    emit_signature_bands, emit_star_edges_from_sorted, BandEntry, CandidateEdge,
+    StreamingStarEmitter,
+};
 use crate::minhash::{MinHashSignature, MinHasher};
 use crate::rescue::resolve_cluster;
+
+struct ComponentResult {
+    roots: Vec<u32>,
+    retained_signatures: Option<Vec<Option<MinHashSignature>>>,
+}
 
 /// Tier 2 fuzzy near-duplicate detector (`MinHash + LSH + Star Graph + Lock-Free DSU`).
 #[derive(Debug, Clone)]
@@ -118,30 +126,12 @@ impl<P: WinnerPolicy> FuzzyDeduplicator<P> {
             Ok(entries)
         }
     }
-}
 
-impl<P: WinnerPolicy> Deduplicator for FuzzyDeduplicator<P> {
-    fn name(&self) -> &'static str {
-        "fuzzy"
-    }
-
-    fn tier(&self) -> Option<DedupTier> {
-        Some(DedupTier::Fuzzy)
-    }
-
-    fn deduplicate(&self, docs: &[DocRecord<'_>]) -> Result<Vec<DedupDecision>> {
-        validate_doc_batch(docs)?;
-        if docs.is_empty() {
-            return Ok(Vec::new());
-        }
-        if docs.len() > u32::MAX as usize {
-            return Err(DedupError::CapacityExceeded {
-                count: docs.len(),
-                max: u32::MAX as usize,
-            });
-        }
-
-        let use_parallel = docs.len() >= self.config.parallel_threshold;
+    fn compute_components_in_memory(
+        &self,
+        docs: &[DocRecord<'_>],
+        use_parallel: bool,
+    ) -> Result<ComponentResult> {
         let signatures = self.sketch_batch(docs, use_parallel);
         let mut entries = self.build_band_entries(&signatures, use_parallel)?;
 
@@ -173,6 +163,99 @@ impl<P: WinnerPolicy> Deduplicator for FuzzyDeduplicator<P> {
             });
             drop(entries);
             dsu.into_components()
+        };
+
+        Ok(ComponentResult {
+            roots,
+            retained_signatures,
+        })
+    }
+
+    fn compute_components_out_of_core(
+        &self,
+        docs: &[DocRecord<'_>],
+        spill_config: &SpillConfig,
+        use_parallel: bool,
+    ) -> Result<ComponentResult> {
+        let mut sorter = ExternalBucketSorter::<BandEntry>::new(spill_config.clone())?;
+        let retain_sigs = self.config.non_transitive_rescue_threshold.is_some();
+        let mut retained_signatures = retain_sigs.then(|| Vec::with_capacity(docs.len()));
+
+        // Stream document sketching and band emission in bounded chunks so we never hold
+        // all `num_bands * N` band entries (or unneeded signatures) in RAM at once.
+        let docs_per_chunk = (sorter.max_buffer_records() / self.config.lsh.num_bands).max(16);
+        let mut doc_bands = Vec::with_capacity(self.config.lsh.num_bands);
+
+        for (chunk_idx, chunk) in docs.chunks(docs_per_chunk).enumerate() {
+            let base = chunk_idx * docs_per_chunk;
+            let chunk_sigs = self.sketch_batch(chunk, use_parallel);
+            for (offset, sig) in chunk_sigs.into_iter().enumerate() {
+                if let Some(ref s) = sig {
+                    doc_bands.clear();
+                    emit_signature_bands(
+                        (base + offset) as u32,
+                        s,
+                        &self.config.lsh,
+                        &mut doc_bands,
+                    )?;
+                    for &entry in &doc_bands {
+                        sorter.push(entry)?;
+                    }
+                }
+                if let Some(ref mut all_sigs) = retained_signatures {
+                    all_sigs.push(sig);
+                }
+            }
+        }
+
+        // Stream sorted partitions through StreamingStarEmitter directly into compact DSU.
+        let mut dsu = SerialDsu::new(docs.len())?;
+        {
+            let mut emitter = StreamingStarEmitter::new(self.config.lsh, |edge| {
+                dsu.union(edge.u, edge.v);
+            });
+            sorter.finish_sorted(|entry| {
+                emitter.push(entry);
+                Ok(())
+            })?;
+            let _stats = emitter.finish();
+        }
+
+        Ok(ComponentResult {
+            roots: dsu.into_components(),
+            retained_signatures,
+        })
+    }
+}
+
+impl<P: WinnerPolicy> Deduplicator for FuzzyDeduplicator<P> {
+    fn name(&self) -> &'static str {
+        "fuzzy"
+    }
+
+    fn tier(&self) -> Option<DedupTier> {
+        Some(DedupTier::Fuzzy)
+    }
+
+    fn deduplicate(&self, docs: &[DocRecord<'_>]) -> Result<Vec<DedupDecision>> {
+        validate_doc_batch(docs)?;
+        if docs.is_empty() {
+            return Ok(Vec::new());
+        }
+        if docs.len() > u32::MAX as usize {
+            return Err(DedupError::CapacityExceeded {
+                count: docs.len(),
+                max: u32::MAX as usize,
+            });
+        }
+
+        let use_parallel = docs.len() >= self.config.parallel_threshold;
+        let ComponentResult {
+            roots,
+            retained_signatures,
+        } = match self.config.spill.as_ref() {
+            Some(spill) => self.compute_components_out_of_core(docs, spill, use_parallel)?,
+            None => self.compute_components_in_memory(docs, use_parallel)?,
         };
 
         // Fast singleton bypass: count component sizes in O(N) so singleton documents never
@@ -216,11 +299,12 @@ impl<P: WinnerPolicy> Deduplicator for FuzzyDeduplicator<P> {
 mod tests {
     use corpus_dedup_core::{
         BuiltInPolicy, DedupTier, Deduplicator, DocId, DocRecord, HighestQuality, LowestId,
+        SpillConfig,
     };
 
     use super::FuzzyDeduplicator;
     use crate::config::FuzzyConfig;
-    use crate::lsh::LshConfig;
+    use crate::lsh::{HotBucketPolicy, LshConfig};
     use crate::minhash::{MinHashAlgorithm, MinHashConfig};
     use crate::shingling::ShingleMode;
 
@@ -301,7 +385,7 @@ mod tests {
             );
 
         // Without rescue: transitive closure merges all three under DocId(1).
-        let no_rescue = FuzzyDeduplicator::new(base_cfg, LowestId).expect("valid");
+        let no_rescue = FuzzyDeduplicator::new(base_cfg.clone(), LowestId).expect("valid");
         let d_no_rescue = no_rescue.deduplicate(&docs).expect("dedup without rescue");
         assert!(!d_no_rescue[0].is_duplicate);
         assert!(d_no_rescue[1].is_duplicate);
@@ -325,7 +409,6 @@ mod tests {
             let base = token_doc(&format!("c{cluster}"), 0, 60);
             texts.push(base);
             for variant in 1..6 {
-                // Slightly perturb tail tokens so variants remain high-Jaccard near-duplicates.
                 let perturbed = format!(
                     "{} tail_{cluster}_{variant}",
                     token_doc(&format!("c{cluster}"), 0, 58)
@@ -356,7 +439,7 @@ mod tests {
                 .with_non_transitive_rescue(0.75);
 
             let serial = FuzzyDeduplicator::new(
-                base_cfg.with_parallel_threshold(usize::MAX),
+                base_cfg.clone().with_parallel_threshold(usize::MAX),
                 HighestQuality,
             )
             .expect("serial fuzzy");
@@ -367,6 +450,59 @@ mod tests {
             let out_serial = serial.deduplicate(&docs).expect("serial run");
             let out_parallel = parallel.deduplicate(&docs).expect("parallel run");
             assert_eq!(out_serial, out_parallel);
+        }
+    }
+
+    #[test]
+    fn out_of_core_spill_mode_matches_in_memory_byte_for_byte() {
+        let spill_root = tempfile::tempdir().expect("temp spill root");
+        let mut texts = Vec::with_capacity(100);
+        for cluster in 0..16 {
+            for variant in 0..6 {
+                texts.push(format!(
+                    "{} v_{cluster}_{variant}",
+                    token_doc(&format!("g{cluster}"), 0, 55)
+                ));
+            }
+        }
+        texts.push("too short".to_owned());
+
+        let docs: Vec<DocRecord<'_>> = texts
+            .iter()
+            .enumerate()
+            .map(|(i, text)| {
+                DocRecord::from_text(DocId(500 + i as u64), text)
+                    .with_quality_score((i % 9) as f32 * 0.11)
+            })
+            .collect();
+
+        let spill = SpillConfig::with_memory_budget_bytes(512)
+            .with_num_partitions(8)
+            .with_spill_dir(spill_root.path());
+
+        for (rescue, hot_policy) in [
+            (None, HotBucketPolicy::Truncate),
+            (Some(0.75), HotBucketPolicy::Truncate),
+            (None, HotBucketPolicy::Skip),
+        ] {
+            let mut base_cfg = FuzzyConfig::new()
+                .with_minhash(MinHashConfig::new().with_shingle_mode(ShingleMode::WordNgram(3)))
+                .with_lsh(
+                    LshConfig::default()
+                        .with_max_bucket_size(Some(4))
+                        .with_hot_bucket_policy(hot_policy),
+                );
+            if let Some(t) = rescue {
+                base_cfg = base_cfg.with_non_transitive_rescue(t);
+            }
+
+            let mem = FuzzyDeduplicator::new(base_cfg.clone(), HighestQuality).expect("mem");
+            let ooc = FuzzyDeduplicator::new(base_cfg.with_spill(spill.clone()), HighestQuality)
+                .expect("ooc");
+
+            let mem_out = mem.deduplicate(&docs).expect("in-memory fuzzy");
+            let ooc_out = ooc.deduplicate(&docs).expect("out-of-core fuzzy");
+            assert_eq!(mem_out, ooc_out);
         }
     }
 
