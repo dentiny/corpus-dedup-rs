@@ -9,4 +9,6 @@ pub use corpus_dedup_core::{
     BuiltInPolicy, DedupDecision, DedupError, DedupTier, Deduplicator, DocId, DocMeta, DocRecord,
     HighestQuality, LongestDoc, LowestId, Result, WinnerPolicy,
 };
+pub use corpus_dedup_exact as exact;
+pub use corpus_dedup_exact::{ExactConfig, ExactDeduplicator, HashAlgorithm, NormalizationMode};
 pub use decontam_norm;
