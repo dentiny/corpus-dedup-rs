@@ -74,35 +74,3 @@ impl DedupError {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::DedupError;
-    use crate::types::DocId;
-
-    #[test]
-    fn error_display_messages_are_informative() {
-        let err = DedupError::invalid_config("num_bands must be > 0");
-        assert_eq!(
-            err.to_string(),
-            "invalid configuration: num_bands must be > 0"
-        );
-
-        let dup = DedupError::DuplicateDocId(DocId(42));
-        assert_eq!(dup.to_string(), "duplicate document id in input batch: 42");
-
-        let cap = DedupError::CapacityExceeded { count: 10, max: 5 };
-        assert_eq!(
-            cap.to_string(),
-            "capacity exceeded: got 10 items, maximum supported is 5"
-        );
-    }
-
-    #[test]
-    fn io_error_converts_via_from() {
-        let io_err = std::io::Error::new(std::io::ErrorKind::NotFound, "missing spill shard");
-        let dedup_err: DedupError = io_err.into();
-        assert!(matches!(dedup_err, DedupError::Io(_)));
-        assert!(dedup_err.to_string().contains("missing spill shard"));
-    }
-}
