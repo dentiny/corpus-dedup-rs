@@ -16,6 +16,7 @@ pub use lsh::{
     BandKey, CandidateEdge, EmissionStats, HotBucketPolicy, LshConfig, StreamingStarEmitter,
 };
 pub use minhash::{
-    MersenneMinHasher, MinHashAlgorithm, MinHashConfig, MinHashSignature, MinHasher, OphMinHasher,
+    MersenneMinHasher, MinHashAlgorithm, MinHashConfig, MinHashSignature, MinHashSketcher,
+    MinHasher, OphMinHasher,
 };
 pub use shingling::ShingleMode;

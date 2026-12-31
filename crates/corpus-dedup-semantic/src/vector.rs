@@ -87,6 +87,8 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> Result<f32> {
 
 #[cfg(test)]
 mod tests {
+    use more_asserts::assert_lt;
+
     use super::{cosine_similarity, dot_f32_8wide, l2_norm, normalize_l2};
 
     #[test]
@@ -97,13 +99,10 @@ mod tests {
             let exact_f64: f64 = a.iter().zip(&b).map(|(&x, &y)| x as f64 * y as f64).sum();
             let wide = dot_f32_8wide(&a, &b) as f64;
             let rel_err = (exact_f64 - wide).abs() / exact_f64.abs().max(1.0);
-            assert!(
-                rel_err < 1e-5,
-                "len={len}: exact={exact_f64} vs wide={wide} (rel_err={rel_err})"
-            );
+            assert_lt!(rel_err, 1e-5, "len={len}: exact={exact_f64} vs wide={wide}");
 
             let unit = normalize_l2(&a).expect("valid vec");
-            assert!((l2_norm(&unit) - 1.0).abs() < 1e-5);
+            assert_lt!((l2_norm(&unit) - 1.0).abs(), 1e-5);
         }
     }
 
@@ -116,8 +115,8 @@ mod tests {
         assert!(cosine_similarity(&[1.0, 0.0], &[1.0, 0.0, 0.0]).is_err());
 
         let same = cosine_similarity(&[3.0, 4.0], &[6.0, 8.0]).expect("collinear");
-        assert!((same - 1.0).abs() < 1e-6);
+        assert_lt!((same - 1.0).abs(), 1e-6);
         let orth = cosine_similarity(&[1.0, 0.0], &[0.0, 1.0]).expect("orthogonal");
-        assert!(orth.abs() < 1e-6);
+        assert_lt!(orth.abs(), 1e-6);
     }
 }

@@ -15,4 +15,5 @@ tempfile.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+more-asserts.workspace = true
 serde_json.workspace = true

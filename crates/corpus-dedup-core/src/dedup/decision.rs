@@ -5,8 +5,9 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{DedupError, Result};
+use crate::policy::WinnerPolicy;
 
-use super::document::DocId;
+use super::document::{DocId, DocRecord};
 
 /// Deduplication stage that marked a document as a duplicate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -161,6 +162,69 @@ impl DedupDecision {
 
         Ok(())
     }
+}
+
+/// Initializes a 1:1 aligned vector of singleton [`DedupDecision::unique`] entries for `docs`.
+pub fn init_unique_decisions(docs: &[DocRecord<'_>]) -> Vec<DedupDecision> {
+    docs.iter()
+        .map(|doc| DedupDecision::unique(doc.meta.id))
+        .collect()
+}
+
+/// Elects the winning representative from `indices` (dense indices into `docs`) using `policy`
+/// and writes representative / duplicate [`DedupDecision`] entries into `decisions`.
+///
+/// No-op for clusters with fewer than 2 members.
+pub fn assign_cluster_decisions<P: WinnerPolicy>(
+    indices: &[usize],
+    docs: &[DocRecord<'_>],
+    tier: DedupTier,
+    policy: &P,
+    decisions: &mut [DedupDecision],
+) {
+    if indices.len() < 2 {
+        return;
+    }
+
+    let mut winner_idx = indices[0];
+    for &cand in &indices[1..] {
+        if policy.is_better(&docs[cand].meta, &docs[winner_idx].meta) {
+            winner_idx = cand;
+        }
+    }
+
+    let winner_id = docs[winner_idx].meta.id;
+    let cluster_id = winner_id.as_u64();
+    for &idx in indices {
+        let doc_id = docs[idx].meta.id;
+        decisions[idx] = if idx == winner_idx {
+            DedupDecision::representative(doc_id, cluster_id)
+        } else {
+            DedupDecision::duplicate(doc_id, tier, cluster_id, winner_id)
+        };
+    }
+}
+
+/// Validates that `decisions` is strictly 1:1 aligned with `docs` and every decision
+/// satisfies [`DedupDecision::validate`].
+pub fn validate_decisions(docs: &[DocRecord<'_>], decisions: &[DedupDecision]) -> Result<()> {
+    if decisions.len() != docs.len() {
+        return Err(DedupError::invalid_input(format!(
+            "decision count {} does not match document count {}",
+            decisions.len(),
+            docs.len()
+        )));
+    }
+    for (doc, decision) in docs.iter().zip(decisions.iter()) {
+        if decision.doc_id != doc.meta.id {
+            return Err(DedupError::invalid_decision(
+                decision.doc_id,
+                format!("expected aligned doc_id {}", doc.meta.id),
+            ));
+        }
+        decision.validate()?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

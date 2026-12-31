@@ -74,54 +74,28 @@ mod tests {
     use std::io::Write;
 
     use super::SpillReader;
-    use crate::external_sort::{FixedRecord, SpillWriter};
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-    struct SampleRec(u64, u32);
-
-    impl FixedRecord for SampleRec {
-        const BYTE_LEN: usize = 12;
-
-        fn partition_hash(&self) -> u64 {
-            self.0
-        }
-
-        fn encode(&self, dst: &mut [u8]) {
-            dst[0..8].copy_from_slice(&self.0.to_le_bytes());
-            dst[8..12].copy_from_slice(&self.1.to_le_bytes());
-        }
-
-        fn decode(src: &[u8]) -> Self {
-            let mut a = [0_u8; 8];
-            let mut b = [0_u8; 4];
-            a.copy_from_slice(&src[0..8]);
-            b.copy_from_slice(&src[8..12]);
-            Self(u64::from_le_bytes(a), u32::from_le_bytes(b))
-        }
-    }
+    use crate::external_sort::codec::TestRecord;
+    use crate::external_sort::SpillWriter;
 
     #[test]
     fn writer_and_reader_roundtrip_append_and_reject_truncated_tail() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("shard.bin");
 
-        let mut writer = SpillWriter::<SampleRec>::create(&path).expect("create");
-        writer
-            .write_slice(&[SampleRec(10, 1), SampleRec(20, 2)])
-            .expect("write slice");
+        let r1 = TestRecord { key: 10, doc: 1 };
+        let r2 = TestRecord { key: 20, doc: 2 };
+        let r3 = TestRecord { key: 30, doc: 3 };
+
+        let mut writer = SpillWriter::<TestRecord>::create(&path).expect("create");
+        writer.write_slice(&[r1, r2]).expect("write slice");
         writer.finish().expect("finish create");
 
-        let mut appender = SpillWriter::<SampleRec>::append(&path).expect("append");
-        appender
-            .write_record(&SampleRec(30, 3))
-            .expect("append rec");
+        let mut appender = SpillWriter::<TestRecord>::append(&path).expect("append");
+        appender.write_record(&r3).expect("append rec");
         appender.finish().expect("finish append");
 
-        let all = SpillReader::<SampleRec>::read_all(&path, 3).expect("read all");
-        assert_eq!(
-            all,
-            vec![SampleRec(10, 1), SampleRec(20, 2), SampleRec(30, 3)]
-        );
+        let all = SpillReader::<TestRecord>::read_all(&path, 3).expect("read all");
+        assert_eq!(all, vec![r1, r2, r3]);
 
         // Append 5 trailing bytes to simulate a truncated shard and verify fail-closed error.
         let mut raw = std::fs::OpenOptions::new()
@@ -131,10 +105,10 @@ mod tests {
         raw.write_all(&[1, 2, 3, 4, 5]).expect("corrupt tail");
         drop(raw);
 
-        let mut reader = SpillReader::<SampleRec>::open(&path).expect("open");
-        assert_eq!(reader.read_next().expect("rec 1"), Some(SampleRec(10, 1)));
-        assert_eq!(reader.read_next().expect("rec 2"), Some(SampleRec(20, 2)));
-        assert_eq!(reader.read_next().expect("rec 3"), Some(SampleRec(30, 3)));
+        let mut reader = SpillReader::<TestRecord>::open(&path).expect("open");
+        assert_eq!(reader.read_next().expect("rec 1"), Some(r1));
+        assert_eq!(reader.read_next().expect("rec 2"), Some(r2));
+        assert_eq!(reader.read_next().expect("rec 3"), Some(r3));
         assert!(reader.read_next().is_err());
     }
 }

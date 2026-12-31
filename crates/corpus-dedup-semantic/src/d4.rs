@@ -25,6 +25,8 @@ pub fn d4_cluster_weight(cluster_size: usize, alpha: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    use more_asserts::{assert_gt, assert_lt};
+
     use super::d4_cluster_weight;
 
     #[test]
@@ -36,9 +38,11 @@ mod tests {
         let w16 = d4_cluster_weight(16, 0.5);
         let w100 = d4_cluster_weight(100, 0.5);
 
-        assert!((w4 - 0.5).abs() < 1e-6);
-        assert!((w16 - 0.25).abs() < 1e-6);
-        assert!((w100 - 0.1).abs() < 1e-6);
-        assert!(w4 > w16 && w16 > w100 && w100 > 0.0);
+        assert_lt!((w4 - 0.5).abs(), 1e-6);
+        assert_lt!((w16 - 0.25).abs(), 1e-6);
+        assert_lt!((w100 - 0.1).abs(), 1e-6);
+        assert_gt!(w4, w16);
+        assert_gt!(w16, w100);
+        assert_gt!(w100, 0.0);
     }
 }

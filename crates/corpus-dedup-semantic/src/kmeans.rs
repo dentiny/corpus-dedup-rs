@@ -1,7 +1,7 @@
 //! Deterministic spherical K-Means++ clustering (exact Lloyd and Mini-Batch) over
 //! L2-normalized `f32` embeddings.
 
-use corpus_dedup_core::Result;
+use corpus_dedup_core::{Result, SplitMix64};
 use rayon::prelude::*;
 
 use crate::config::SemanticConfig;
@@ -16,22 +16,6 @@ pub struct KMeansResult {
     pub assignments: Vec<usize>,
     /// Cosine similarity (`dot(x_i, centroid[assignments[i]])`) of each vector to its centroid.
     pub centroid_similarities: Vec<f32>,
-}
-
-/// Deterministic `SplitMix64` PRNG step for reproducible K-Means++ and mini-batch sampling.
-#[inline]
-fn splitmix64(state: &mut u64) -> u64 {
-    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    let mut z = *state;
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
-}
-
-/// Uniform `f64` in `[0.0, 1.0)` derived from `SplitMix64`.
-#[inline]
-fn next_unit_f64(state: &mut u64) -> f64 {
-    (splitmix64(state) >> 11) as f64 * (1.0 / (1_u64 << 53) as f64)
 }
 
 #[inline]
@@ -51,10 +35,10 @@ fn nearest_centroid(vec: &[f32], centroids: &[Vec<f32>]) -> (usize, f32) {
 
 fn init_kmeans_pp(unit_vecs: &[Vec<f32>], k: usize, seed: u64) -> Vec<Vec<f32>> {
     let n = unit_vecs.len();
-    let mut rng = seed;
+    let mut rng = SplitMix64::new(seed);
     let mut centroids = Vec::with_capacity(k);
 
-    let first_idx = (splitmix64(&mut rng) as usize) % n;
+    let first_idx = rng.next_index(n);
     centroids.push(unit_vecs[first_idx].clone());
 
     let mut min_dists = vec![f64::INFINITY; n];
@@ -73,7 +57,7 @@ fn init_kmeans_pp(unit_vecs: &[Vec<f32>], k: usize, seed: u64) -> Vec<Vec<f32>> 
             break;
         }
 
-        let target = next_unit_f64(&mut rng) * total_weight;
+        let target = rng.next_f64() * total_weight;
         let mut acc = 0.0_f64;
         let mut chosen = n - 1;
         for (i, &w) in min_dists.iter().enumerate() {
@@ -153,14 +137,14 @@ pub fn fit_spherical_kmeans(
 
     match config.mini_batch_size {
         Some(batch_size) if batch_size < n => {
-            let mut rng = config.seed ^ 0xA5A5_5A5A_1234_5678;
+            let mut rng = SplitMix64::new(config.seed ^ 0xA5A5_5A5A_1234_5678);
             let mut counts = vec![0_u64; actual_k];
             let mut batch_indices = Vec::with_capacity(batch_size);
 
             for _ in 0..config.max_kmeans_iters {
                 batch_indices.clear();
                 for _ in 0..batch_size {
-                    batch_indices.push((splitmix64(&mut rng) as usize) % n);
+                    batch_indices.push(rng.next_index(n));
                 }
 
                 let batch_assign: Vec<usize> =

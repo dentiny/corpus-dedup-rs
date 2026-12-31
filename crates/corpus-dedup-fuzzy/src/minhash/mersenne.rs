@@ -1,27 +1,14 @@
 //! Fast Universal MinHash modulo Mersenne prime `2^61 - 1` with 8-wide unrolled lanes.
 
-use corpus_dedup_core::{DedupError, Result};
+use corpus_dedup_core::{mix64, DedupError, Result, SplitMix64};
+
+use crate::shingling::ShingleMode;
 
 use super::signature::MinHashSignature;
+use super::sketcher::MinHashSketcher;
 
 /// Mersenne prime `P = 2^61 - 1`.
 pub const MERSENNE_61: u64 = (1_u64 << 61) - 1;
-
-/// Deterministic bijective 64-bit finalizer (`SplitMix64` avalanche) used to break
-/// arithmetic progressions before universal hashing modulo `2^61 - 1`.
-#[inline]
-pub(crate) fn mix64(mut z: u64) -> u64 {
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
-}
-
-/// Deterministic `SplitMix64` PRNG step used to derive cross-platform hash parameters.
-#[inline]
-pub(crate) fn splitmix64(state: &mut u64) -> u64 {
-    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    mix64(*state)
-}
 
 /// Exact modulo `2^61 - 1` for any `u64` using bit shifts and a single conditional subtraction.
 #[inline]
@@ -47,7 +34,7 @@ pub(crate) fn fast_mod_mersenne61_u128(x: u128) -> u64 {
     }
 }
 
-/// Universal MinHash sketcher using `h_i(x) = (a_i * (x mod P) + b_i) mod P` with `P = 2^61 - 1`.
+/// Universal MinHash sketcher using `h_i(x) = (a_i * (mix64(x) mod P) + b_i) mod P` with `P = 2^61 - 1`.
 ///
 /// Pre-reduces each shingle once modulo `P` so every lane multiplication stays strictly
 /// below `P^2 < 2^122` (no `u64` overflow and zero hardware division instructions), and
@@ -69,21 +56,21 @@ impl MersenneMinHasher {
             return Err(DedupError::invalid_config("num_hashes must be > 0"));
         }
 
-        let mut rng = seed;
+        let mut rng = SplitMix64::new(seed);
         let mut a = Vec::with_capacity(num_hashes);
         let mut b = Vec::with_capacity(num_hashes);
 
         for _ in 0..num_hashes {
             // Draw uniform odd `a_i` in `[1, MERSENNE_61 - 2]`.
             let ai = loop {
-                let candidate = (splitmix64(&mut rng) & MERSENNE_61) | 1;
+                let candidate = (rng.next_u64() & MERSENNE_61) | 1;
                 if candidate < MERSENNE_61 {
                     break candidate;
                 }
             };
             // Draw uniform `b_i` in `[0, MERSENNE_61 - 1]`.
             let bi = loop {
-                let candidate = splitmix64(&mut rng) & MERSENNE_61;
+                let candidate = rng.next_u64() & MERSENNE_61;
                 if candidate < MERSENNE_61 {
                     break candidate;
                 }
@@ -151,36 +138,55 @@ impl MersenneMinHasher {
         }
     }
 
-    /// Computes a [`MinHashSignature`] from a stream of `u64` shingle hashes.
-    ///
-    /// Returns `None` if the shingle iterator is empty (protecting short documents from
-    /// collapsing into identical `u64::MAX` sentinel signatures).
+    /// Computes a [`MinHashSignature`] from a stream of `u64` shingle hashes (`None` if empty).
     pub fn hash_shingles(
         &self,
         shingles: impl IntoIterator<Item = u64>,
     ) -> Option<MinHashSignature> {
         let mut sig = vec![u64::MAX; self.num_hashes];
         let mut seen_any = false;
-
         for shingle in shingles {
             seen_any = true;
             self.update_signature(&mut sig, shingle);
         }
-
         seen_any.then(|| MinHashSignature::new(sig))
+    }
+}
+
+impl MinHashSketcher for MersenneMinHasher {
+    #[inline]
+    fn num_hashes(&self) -> usize {
+        self.num_hashes
+    }
+
+    #[inline]
+    fn seed(&self) -> u64 {
+        self.seed
+    }
+
+    fn sketch_text(&self, text: &str, mode: ShingleMode) -> Option<MinHashSignature> {
+        let mut sig = vec![u64::MAX; self.num_hashes];
+        let count = mode.visit_shingles(text, |shingle| self.update_signature(&mut sig, shingle));
+        (count > 0).then(|| MinHashSignature::new(sig))
+    }
+
+    fn sketch_shingle_slice(&self, shingles: &[u64]) -> Option<MinHashSignature> {
+        self.hash_shingles(shingles.iter().copied())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use corpus_dedup_core::SplitMix64;
+
     use super::{
-        fast_mod_mersenne61_u128, fast_mod_mersenne61_u64, splitmix64, MersenneMinHasher,
-        MERSENNE_61,
+        fast_mod_mersenne61_u128, fast_mod_mersenne61_u64, MersenneMinHasher, MERSENNE_61,
     };
+    use crate::minhash::sketcher::assert_unbiased_jaccard_and_determinism;
 
     #[test]
     fn fast_mod_mersenne61_matches_exact_remainder_at_boundaries() {
-        let u64_edges = [
+        for x in [
             0_u64,
             1,
             42,
@@ -190,54 +196,30 @@ mod tests {
             2 * MERSENNE_61,
             u64::MAX - 1,
             u64::MAX,
-        ];
-        for x in u64_edges {
+        ] {
             assert_eq!(fast_mod_mersenne61_u64(x), x % MERSENNE_61);
         }
 
         let p = MERSENNE_61 as u128;
         let max_valid = (p - 1) * (p - 1) + (p - 1);
-        let u128_edges = [0_u128, 1, p - 1, p, p + 1, 2 * p, max_valid - 1, max_valid];
-        for x in u128_edges {
+        for x in [0_u128, 1, p - 1, p, p + 1, 2 * p, max_valid - 1, max_valid] {
             assert_eq!(fast_mod_mersenne61_u128(x) as u128, x % p);
         }
 
-        let mut rng = 0xDEAD_BEEF_CAFE_BABE;
+        let mut rng = SplitMix64::new(0xDEAD_BEEF_CAFE_BABE);
         for _ in 0..10_000 {
-            let a = (splitmix64(&mut rng) % (MERSENNE_61 - 1)) + 1;
-            let b = splitmix64(&mut rng) % MERSENNE_61;
-            let x = fast_mod_mersenne61_u64(splitmix64(&mut rng));
+            let a = (rng.next_u64() % (MERSENNE_61 - 1)) + 1;
+            let b = rng.next_u64() % MERSENNE_61;
+            let x = fast_mod_mersenne61_u64(rng.next_u64());
             let prod = (a as u128) * (x as u128) + (b as u128);
             assert_eq!(fast_mod_mersenne61_u128(prod) as u128, prod % p);
         }
     }
 
     #[test]
-    fn universal_minhash_is_deterministic_handles_empty_and_tracks_exact_jaccard() {
+    fn universal_minhash_tracks_exact_jaccard_deterministically() {
         assert!(MersenneMinHasher::new(0, 1).is_err());
-
         let hasher = MersenneMinHasher::new(260, 42).expect("valid hasher");
-        assert!(hasher.hash_shingles(std::iter::empty()).is_none());
-
-        // Set A = 0..1000, Set B = 200..1200 => |A ∩ B| = 800, |A ∪ B| = 1200 => exact J = 2/3.
-        let sig_a = hasher.hash_shingles(0_u64..1000).expect("non-empty A");
-        let sig_b = hasher.hash_shingles(200_u64..1200).expect("non-empty B");
-        let sig_c = hasher.hash_shingles(5000_u64..6000).expect("non-empty C");
-
-        // Determinism across repeated runs and freshly constructed identical hashers.
-        let hasher2 = MersenneMinHasher::new(260, 42).expect("valid hasher 2");
-        assert_eq!(sig_a, hasher2.hash_shingles(0_u64..1000).expect("repeat A"));
-
-        let est_ab = sig_a.estimate_jaccard(&sig_b).expect("jaccard AB");
-        let exact_ab: f64 = 800.0 / 1200.0;
-        let std_err = (exact_ab * (1.0 - exact_ab) / 260.0).sqrt();
-        assert!(
-            (est_ab - exact_ab).abs() <= 3.0 * std_err,
-            "est={est_ab:.4}, exact={exact_ab:.4}, std_err={std_err:.4}"
-        );
-
-        // Disjoint sets should have near-zero estimated Jaccard.
-        let est_ac = sig_a.estimate_jaccard(&sig_c).expect("jaccard AC");
-        assert!(est_ac < 0.05, "disjoint estimate too high: {est_ac:.4}");
+        assert_unbiased_jaccard_and_determinism(&hasher, 3.0);
     }
 }

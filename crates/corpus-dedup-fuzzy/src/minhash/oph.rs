@@ -1,9 +1,12 @@
 //! One-Permutation Hashing (OPH) with Optimal Densification for `O(L + K)` sketching.
 
-use corpus_dedup_core::{DedupError, Result};
+use corpus_dedup_core::{fast_range, DedupError, Result, SplitMix64};
 
-use super::mersenne::{fast_mod_mersenne61_u64, splitmix64};
+use crate::shingling::ShingleMode;
+
+use super::mersenne::fast_mod_mersenne61_u64;
 use super::signature::MinHashSignature;
+use super::sketcher::MinHashSketcher;
 
 /// Sentinel marking an empty OPH bin prior to densification.
 ///
@@ -11,20 +14,14 @@ use super::signature::MinHashSignature;
 /// can never collide with a valid hash.
 const EMPTY_BIN: u64 = u64::MAX;
 
-/// Maps a uniform 64-bit hash `h` into `0..n` without hardware division (Lemire's fast range).
-#[inline]
-fn fast_range(h: u64, n: usize) -> usize {
-    (((h as u128) * (n as u128)) >> 64) as usize
-}
-
 /// Deterministic probe index for Optimal Densification (Shrivastava 2017).
 #[inline]
 fn probe_bin(bin: usize, attempt: u64, num_hashes: usize, seed: u64) -> usize {
-    let mut state = seed
-        ^ (bin as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ attempt.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    let h = splitmix64(&mut state);
-    fast_range(h, num_hashes)
+    let mut rng = SplitMix64::new(
+        seed ^ (bin as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ attempt.wrapping_mul(0xBF58_476D_1CE4_E5B9),
+    );
+    fast_range(rng.next_u64(), num_hashes)
 }
 
 /// `O(L + K)` One-Permutation Hashing (OPH) with Optimal Densification.
@@ -65,10 +62,9 @@ impl OphMinHasher {
     #[inline]
     pub fn update_raw_bins(&self, raw: &mut [u64], shingle: u64) {
         debug_assert_eq!(raw.len(), self.num_hashes);
-        let mut state = shingle ^ self.seed;
-        let h_bin = splitmix64(&mut state);
-        let h_val = fast_mod_mersenne61_u64(splitmix64(&mut state));
-        let bin = fast_range(h_bin, self.num_hashes);
+        let mut rng = SplitMix64::new(shingle ^ self.seed);
+        let bin = rng.next_index(self.num_hashes);
+        let h_val = fast_mod_mersenne61_u64(rng.next_u64());
         if h_val < raw[bin] {
             raw[bin] = h_val;
         }
@@ -111,35 +107,54 @@ impl OphMinHasher {
         MinHashSignature::new(densified)
     }
 
-    /// Computes a densified OPH [`MinHashSignature`] in `O(L + K)` time.
-    ///
-    /// Returns `None` if `shingles` is empty.
+    /// Computes a densified OPH [`MinHashSignature`] in `O(L + K)` time (`None` if empty).
     pub fn hash_shingles(
         &self,
         shingles: impl IntoIterator<Item = u64>,
     ) -> Option<MinHashSignature> {
         let mut raw = vec![EMPTY_BIN; self.num_hashes];
         let mut seen_any = false;
-
         for shingle in shingles {
             seen_any = true;
             self.update_raw_bins(&mut raw, shingle);
         }
-
         seen_any.then(|| self.densify(&raw))
+    }
+}
+
+impl MinHashSketcher for OphMinHasher {
+    #[inline]
+    fn num_hashes(&self) -> usize {
+        self.num_hashes
+    }
+
+    #[inline]
+    fn seed(&self) -> u64 {
+        self.seed
+    }
+
+    fn sketch_text(&self, text: &str, mode: ShingleMode) -> Option<MinHashSignature> {
+        let mut raw = vec![EMPTY_BIN; self.num_hashes];
+        let count = mode.visit_shingles(text, |shingle| self.update_raw_bins(&mut raw, shingle));
+        (count > 0).then(|| self.densify(&raw))
+    }
+
+    fn sketch_shingle_slice(&self, shingles: &[u64]) -> Option<MinHashSignature> {
+        self.hash_shingles(shingles.iter().copied())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{OphMinHasher, EMPTY_BIN};
+    use crate::minhash::sketcher::assert_unbiased_jaccard_and_determinism;
 
     #[test]
-    fn oph_handles_empty_densifies_sparse_sets_and_estimates_jaccard() {
+    fn oph_densifies_sparse_sets_and_estimates_jaccard() {
         assert!(OphMinHasher::new(0, 7).is_err());
 
         let hasher = OphMinHasher::new(260, 12345).expect("valid OPH");
-        assert!(hasher.hash_shingles(std::iter::empty()).is_none());
+        assert_unbiased_jaccard_and_determinism(&hasher, 3.5);
 
         // Sparse input with far fewer shingles than K=260 must still fully densify.
         let sparse = hasher
@@ -147,21 +162,5 @@ mod tests {
             .expect("non-empty sparse");
         assert_eq!(sparse.len(), 260);
         assert!(sparse.as_slice().iter().all(|&v| v != EMPTY_BIN));
-
-        // Exact J(A, B) = 800 / 1200 = 2/3.
-        let sig_a = hasher.hash_shingles(0_u64..1000).expect("non-empty A");
-        let sig_b = hasher.hash_shingles(200_u64..1200).expect("non-empty B");
-        let sig_c = hasher.hash_shingles(5000_u64..6000).expect("non-empty C");
-
-        let est_ab = sig_a.estimate_jaccard(&sig_b).expect("jaccard AB");
-        let exact_ab: f64 = 800.0 / 1200.0;
-        let std_err = (exact_ab * (1.0 - exact_ab) / 260.0).sqrt();
-        assert!(
-            (est_ab - exact_ab).abs() <= 3.5 * std_err,
-            "OPH est={est_ab:.4}, exact={exact_ab:.4}, std_err={std_err:.4}"
-        );
-
-        let est_ac = sig_a.estimate_jaccard(&sig_c).expect("jaccard AC");
-        assert!(est_ac < 0.05, "OPH disjoint estimate too high: {est_ac:.4}");
     }
 }

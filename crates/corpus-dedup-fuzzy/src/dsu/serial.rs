@@ -1,6 +1,6 @@
 //! Serial flat-array Disjoint-Set Union (Union-Find) with path halving and union by rank.
 
-use corpus_dedup_core::{DedupError, Result};
+use corpus_dedup_core::{check_u32_capacity, Result};
 
 /// Compact single-threaded Union-Find (`5` bytes per element: `u32` parent + `u8` rank).
 ///
@@ -17,12 +17,7 @@ impl SerialDsu {
     ///
     /// Fails closed if `len > u32::MAX as usize`.
     pub fn new(len: usize) -> Result<Self> {
-        if len > u32::MAX as usize {
-            return Err(DedupError::CapacityExceeded {
-                count: len,
-                max: u32::MAX as usize,
-            });
-        }
+        check_u32_capacity(len)?;
         Ok(Self {
             parent: (0..len as u32).collect(),
             rank: vec![0; len],

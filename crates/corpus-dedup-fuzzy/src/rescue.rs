@@ -6,7 +6,9 @@
 //! similarity against the elected representatives and promotes non-matching members back
 //! into independent representatives.
 
-use corpus_dedup_core::{DedupDecision, DedupTier, DocRecord, Result, WinnerPolicy};
+use corpus_dedup_core::{
+    assign_cluster_decisions, DedupDecision, DedupTier, DocRecord, Result, WinnerPolicy,
+};
 
 use crate::minhash::MinHashSignature;
 
@@ -34,23 +36,8 @@ pub fn resolve_cluster<P: WinnerPolicy>(
 
     match rescue_min_jaccard {
         None => {
-            let mut winner_idx = members[0];
-            for &cand in &members[1..] {
-                if policy.is_better(&docs[cand as usize].meta, &docs[winner_idx as usize].meta) {
-                    winner_idx = cand;
-                }
-            }
-            let winner_id = docs[winner_idx as usize].meta.id;
-            let cluster_id = winner_id.as_u64();
-
-            for &idx in members {
-                let doc_id = docs[idx as usize].meta.id;
-                decisions[idx as usize] = if idx == winner_idx {
-                    DedupDecision::representative(doc_id, cluster_id)
-                } else {
-                    DedupDecision::duplicate(doc_id, DedupTier::Fuzzy, cluster_id, winner_id)
-                };
-            }
+            let usize_members: Vec<usize> = members.iter().map(|&idx| idx as usize).collect();
+            assign_cluster_decisions(&usize_members, docs, DedupTier::Fuzzy, policy, decisions);
             Ok(())
         }
         Some(min_jaccard) => {

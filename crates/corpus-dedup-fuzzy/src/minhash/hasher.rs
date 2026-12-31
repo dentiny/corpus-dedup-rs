@@ -6,11 +6,22 @@ use super::config::{MinHashAlgorithm, MinHashConfig};
 use super::mersenne::MersenneMinHasher;
 use super::oph::OphMinHasher;
 use super::signature::MinHashSignature;
+use super::sketcher::MinHashSketcher;
 
 #[derive(Debug, Clone)]
 enum MinHashBackend {
     Universal(MersenneMinHasher),
     OnePermutation(OphMinHasher),
+}
+
+impl MinHashBackend {
+    #[inline]
+    fn as_sketcher(&self) -> &dyn MinHashSketcher {
+        match self {
+            Self::Universal(m) => m,
+            Self::OnePermutation(o) => o,
+        }
+    }
 }
 
 /// High-level MinHash document sketcher.
@@ -44,34 +55,20 @@ impl MinHasher {
         &self.config
     }
 
-    /// Computes a [`MinHashSignature`] directly from raw document text.
-    ///
-    /// Returns `None` if the document is too short to produce any shingles under the
-    /// configured [`ShingleMode`](crate::ShingleMode).
+    /// Returns the underlying object-safe [`MinHashSketcher`].
+    #[inline]
+    pub fn sketcher(&self) -> &dyn MinHashSketcher {
+        self.backend.as_sketcher()
+    }
+
+    /// Computes a [`MinHashSignature`] directly from raw document text (`None` if too short).
     pub fn sketch_text(&self, text: &str) -> Option<MinHashSignature> {
-        match &self.backend {
-            MinHashBackend::Universal(mersenne) => {
-                let mut sig = vec![u64::MAX; self.config.num_hashes];
-                let count = self
-                    .config
-                    .shingle_mode
-                    .visit_shingles(text, |shingle| mersenne.update_signature(&mut sig, shingle));
-                (count > 0).then(|| MinHashSignature::new(sig))
-            }
-            MinHashBackend::OnePermutation(oph) => {
-                let mut raw = vec![u64::MAX; self.config.num_hashes];
-                let count = self
-                    .config
-                    .shingle_mode
-                    .visit_shingles(text, |shingle| oph.update_raw_bins(&mut raw, shingle));
-                (count > 0).then(|| oph.densify(&raw))
-            }
-        }
+        self.backend
+            .as_sketcher()
+            .sketch_text(text, self.config.shingle_mode)
     }
 
     /// Computes a [`MinHashSignature`] from a precomputed stream of `u64` shingle hashes.
-    ///
-    /// Returns `None` if `shingles` is empty.
     pub fn sketch_shingles(
         &self,
         shingles: impl IntoIterator<Item = u64>,
@@ -90,7 +87,7 @@ mod tests {
     use crate::shingling::ShingleMode;
 
     #[test]
-    fn sketch_text_distinguishes_near_duplicates_from_unrelated_text_and_skips_short_docs() {
+    fn sketch_text_distinguishes_near_duplicates_and_skips_short_docs() {
         let base = "Rust provides memory safety without garbage collection and enables fast \
                     concurrent systems programming across modern multi core CPUs for data pipelines.";
         let near_dup = "Rust provides memory safety without garbage collection and enables fast \
@@ -107,40 +104,15 @@ mod tests {
                 .with_shingle_mode(ShingleMode::WordNgram(3));
             let hasher = MinHasher::new(cfg).expect("valid config");
 
-            // Short document (< 3 tokens) returns None rather than colliding sentinel signature.
             assert!(hasher.sketch_text("too short").is_none());
+            assert_eq!(hasher.sketch_text(base), hasher.sketch_text(base));
 
             let s_base = hasher.sketch_text(base).expect("base sketch");
             let s_near = hasher.sketch_text(near_dup).expect("near sketch");
             let s_other = hasher.sketch_text(unrelated).expect("other sketch");
 
-            let j_near = s_base.estimate_jaccard(&s_near).expect("near jaccard");
-            let j_other = s_base.estimate_jaccard(&s_other).expect("other jaccard");
-            assert!(
-                j_near > 0.75,
-                "{algorithm:?}: expected high Jaccard for near-duplicate, got {j_near:.3}"
-            );
-            assert!(
-                j_other < 0.05,
-                "{algorithm:?}: expected near-zero Jaccard for unrelated doc, got {j_other:.3}"
-            );
-        }
-    }
-
-    #[test]
-    fn sketch_text_is_zero_copy_streaming_and_deterministic_for_universal_and_oph() {
-        let doc = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu";
-        for algorithm in [
-            MinHashAlgorithm::Universal,
-            MinHashAlgorithm::OnePermutation,
-        ] {
-            let cfg = MinHashConfig::new()
-                .with_algorithm(algorithm)
-                .with_num_hashes(128)
-                .with_seed(999);
-            let h1 = MinHasher::new(cfg).expect("h1");
-            let h2 = MinHasher::new(cfg).expect("h2");
-            assert_eq!(h1.sketch_text(doc), h2.sketch_text(doc));
+            more_asserts::assert_gt!(s_base.estimate_jaccard(&s_near).expect("near"), 0.75);
+            more_asserts::assert_lt!(s_base.estimate_jaccard(&s_other).expect("other"), 0.05);
         }
     }
 }

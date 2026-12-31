@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use corpus_dedup_core::{DedupError, Result};
+use corpus_dedup_core::{check_u32_capacity, Result};
 use rayon::prelude::*;
 
 use crate::lsh::CandidateEdge;
@@ -38,12 +38,7 @@ impl ParallelDsu {
     ///
     /// Fails closed if `len > u32::MAX as usize`.
     pub fn new(len: usize) -> Result<Self> {
-        if len > u32::MAX as usize {
-            return Err(DedupError::CapacityExceeded {
-                count: len,
-                max: u32::MAX as usize,
-            });
-        }
+        check_u32_capacity(len)?;
         let mut nodes = Vec::with_capacity(len);
         for i in 0..len as u32 {
             nodes.push(AtomicU64::new(pack(i, 0)));
@@ -197,19 +192,10 @@ mod tests {
     #[test]
     fn parallel_dsu_matches_serial_dsu_on_dense_concurrent_edge_stream() {
         const N: usize = 4_000;
-        let mut edges = Vec::with_capacity(12_000);
-        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
-        for _ in 0..12_000 {
-            state = state
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            let a = ((state >> 32) as usize % N) as u32;
-            state = state
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            let b = ((state >> 32) as usize % N) as u32;
-            edges.push(CandidateEdge::new(a, b));
-        }
+        let mut rng = corpus_dedup_core::SplitMix64::new(0x9E37_79B9_7F4A_7C15);
+        let edges: Vec<CandidateEdge> = (0..12_000)
+            .map(|_| CandidateEdge::new(rng.next_index(N) as u32, rng.next_index(N) as u32))
+            .collect();
 
         let mut serial = SerialDsu::new(N).expect("serial dsu");
         for edge in &edges {

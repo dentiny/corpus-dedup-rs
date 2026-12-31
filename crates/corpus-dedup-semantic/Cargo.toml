@@ -13,3 +13,6 @@ categories.workspace = true
 corpus-dedup-core.workspace = true
 rayon.workspace = true
 serde.workspace = true
+
+[dev-dependencies]
+more-asserts.workspace = true

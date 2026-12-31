@@ -290,7 +290,7 @@ mod tests {
         assert!(!is_dup.value(2));
         assert!(tier.is_null(2));
         assert_eq!(cluster.value(2), 30);
-        assert!(d4.value(2) > 0.0);
+        more_asserts::assert_gt!(d4.value(2), 0.0);
 
         assert!(is_dup.value(3));
         assert_eq!(tier.value(3), "semantic");
@@ -299,7 +299,7 @@ mod tests {
 
         assert!(!is_dup.value(4));
         assert_eq!(cluster.value(4), 50);
-        assert!((d4.value(4) - 1.0).abs() < 1e-6);
+        more_asserts::assert_lt!((d4.value(4) - 1.0).abs(), 1e-6);
     }
 
     #[test]

@@ -7,8 +7,8 @@
 use std::cmp::Ordering;
 
 use corpus_dedup_core::{
-    validate_doc_batch, BuiltInPolicy, DedupDecision, DedupError, DedupTier, Deduplicator,
-    DocRecord, Result, WinnerPolicy,
+    init_unique_decisions, validate_doc_batch, BuiltInPolicy, DedupDecision, DedupError, DedupTier,
+    Deduplicator, DocRecord, Result, WinnerPolicy,
 };
 use rayon::prelude::*;
 
@@ -188,10 +188,7 @@ impl<P: WinnerPolicy> Deduplicator for SemanticDeduplicator<P> {
             doc_indices.push(doc_idx);
         }
 
-        let mut decisions: Vec<DedupDecision> = docs
-            .iter()
-            .map(|doc| DedupDecision::unique(doc.meta.id))
-            .collect();
+        let mut decisions = init_unique_decisions(docs);
 
         if unit_vecs.is_empty() {
             return Ok(decisions);
@@ -246,7 +243,8 @@ impl<P: WinnerPolicy> Deduplicator for SemanticDeduplicator<P> {
 #[cfg(test)]
 mod tests {
     use corpus_dedup_core::{
-        BuiltInPolicy, DedupTier, Deduplicator, DocId, DocMeta, DocRecord, HighestQuality,
+        validate_decisions, BuiltInPolicy, DedupTier, Deduplicator, DocId, DocMeta, DocRecord,
+        HighestQuality,
     };
 
     use super::SemanticDeduplicator;
@@ -277,10 +275,7 @@ mod tests {
         let dedup = SemanticDeduplicator::new(cfg, HighestQuality).expect("valid semantic dedup");
 
         let decisions = dedup.deduplicate(&docs).expect("semantic dedup succeeds");
-        assert_eq!(decisions.len(), 5);
-        for d in &decisions {
-            assert!(d.validate().is_ok());
-        }
+        validate_decisions(&docs, &decisions).expect("valid aligned decisions");
 
         // Doc 2 beats Doc 1 under HighestQuality.
         assert!(decisions[0].is_duplicate);
@@ -299,11 +294,8 @@ mod tests {
         // D4 weight for sparse cluster 1 (size 1 -> 1.0) strictly exceeds crowded cluster 0 (size 3 -> ~0.577).
         let w_crowded = decisions[1].d4_weight.expect("crowded weight");
         let w_sparse = decisions[3].d4_weight.expect("sparse weight");
-        assert!(
-            w_sparse > w_crowded,
-            "w_sparse={w_sparse}, w_crowded={w_crowded}"
-        );
-        assert!((w_sparse - 1.0).abs() < 1e-6);
+        more_asserts::assert_gt!(w_sparse, w_crowded);
+        more_asserts::assert_lt!((w_sparse - 1.0).abs(), 1e-6);
 
         // Doc 5 without embedding stays unique with no D4 weight.
         assert!(!decisions[4].is_duplicate);

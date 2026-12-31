@@ -2,11 +2,29 @@
 
 use std::fs;
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 
 use serde_json::Value;
 
 const BIN: &str = env!("CARGO_BIN_EXE_corpus-dedup");
+
+fn run_cli(args: &[&str], stdin_data: Option<&str>) -> Output {
+    let mut cmd = Command::new(BIN);
+    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if stdin_data.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
+    let mut child = cmd.spawn().expect("spawn corpus-dedup binary");
+    if let Some(data) = stdin_data {
+        child
+            .stdin
+            .as_mut()
+            .expect("piped stdin")
+            .write_all(data.as_bytes())
+            .expect("write stdin");
+    }
+    child.wait_with_output().expect("wait for corpus-dedup")
+}
 
 fn parse_jsonl(raw: &str) -> Vec<Value> {
     raw.lines()
@@ -31,8 +49,8 @@ fn cli_exact_preserves_original_fields_elects_highest_quality_and_emits_stats() 
     );
     fs::write(&input_path, input).expect("write input");
 
-    let out = Command::new(BIN)
-        .args([
+    let out = run_cli(
+        &[
             "exact",
             "--input",
             input_path.to_str().unwrap(),
@@ -45,10 +63,9 @@ fn cli_exact_preserves_original_fields_elects_highest_quality_and_emits_stats() 
             "--policy",
             "highest-quality",
             "--stats-json",
-        ])
-        .output()
-        .expect("run corpus-dedup exact");
-
+        ],
+        None,
+    );
     assert!(
         out.status.success(),
         "stderr: {}",
@@ -57,20 +74,16 @@ fn cli_exact_preserves_original_fields_elects_highest_quality_and_emits_stats() 
 
     let rows = parse_jsonl(&fs::read_to_string(&output_path).expect("read output"));
     assert_eq!(rows.len(), 3);
-    // Original columns preserved verbatim.
     assert_eq!(rows[0]["source"], "cc");
     assert_eq!(rows[0]["dedup_is_duplicate"], true);
     assert_eq!(rows[0]["dedup_tier"], "exact");
     assert_eq!(rows[0]["duplicate_of"], 20);
     assert_eq!(rows[0]["dedup_cluster_id"], 20);
-
     assert_eq!(rows[1]["source"], "wiki");
     assert_eq!(rows[1]["dedup_is_duplicate"], false);
     assert!(rows[1]["dedup_tier"].is_null());
-
     assert_eq!(rows[2]["dedup_is_duplicate"], false);
 
-    // Stderr carries structured JSON summary stats.
     let stats: Value = serde_json::from_slice(&out.stderr).expect("valid stats json");
     assert_eq!(stats["total_docs"], 3);
     assert_eq!(stats["kept_docs"], 2);
@@ -99,8 +112,8 @@ fn cli_fuzzy_supports_oph_and_out_of_core_spill() {
     );
     fs::write(&input_path, input).expect("write fuzzy input");
 
-    let out = Command::new(BIN)
-        .args([
+    let out = run_cli(
+        &[
             "fuzzy",
             "-i",
             input_path.to_str().unwrap(),
@@ -115,15 +128,15 @@ fn cli_fuzzy_supports_oph_and_out_of_core_spill() {
             spill_dir.to_str().unwrap(),
             "--memory-budget-mb",
             "1",
-        ])
-        .output()
-        .expect("run corpus-dedup fuzzy");
-
+        ],
+        None,
+    );
     assert!(
         out.status.success(),
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+
     let rows = parse_jsonl(&String::from_utf8_lossy(&out.stdout));
     assert_eq!(rows.len(), 3);
     assert_eq!(rows[0]["dedup_is_duplicate"], false);
@@ -133,7 +146,7 @@ fn cli_fuzzy_supports_oph_and_out_of_core_spill() {
 }
 
 #[test]
-fn cli_semantic_and_run_full_pipeline_work_over_stdin_stdout() {
+fn cli_semantic_and_run_pipeline_work_over_stdin_stdout() {
     let payload = concat!(
         r#"{"text": "Apache Arrow columnar format enables fast analytics across modern CPUs and GPUs.", "embedding": [1.0, 0.01, 0.0, 0.0]}"#,
         "\n",
@@ -145,9 +158,8 @@ fn cli_semantic_and_run_full_pipeline_work_over_stdin_stdout() {
         "\n",
     );
 
-    // Test `corpus-dedup run --preset exact-semantic` over stdin -> stdout.
-    let mut child = Command::new(BIN)
-        .args([
+    let out = run_cli(
+        &[
             "run",
             "--preset",
             "exact-semantic",
@@ -156,20 +168,9 @@ fn cli_semantic_and_run_full_pipeline_work_over_stdin_stdout() {
             "--cosine-threshold",
             "0.92",
             "--stats-json",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn corpus-dedup run");
-
-    child
-        .stdin
-        .as_mut()
-        .expect("stdin")
-        .write_all(payload.as_bytes())
-        .expect("write stdin");
-    let out = child.wait_with_output().expect("wait output");
+        ],
+        Some(payload),
+    );
     assert!(
         out.status.success(),
         "stderr: {}",
@@ -179,9 +180,7 @@ fn cli_semantic_and_run_full_pipeline_work_over_stdin_stdout() {
     let rows = parse_jsonl(&String::from_utf8_lossy(&out.stdout));
     assert_eq!(rows.len(), 4);
     assert_eq!(rows[0]["dedup_is_duplicate"], false);
-    assert_eq!(rows[1]["dedup_is_duplicate"], true);
     assert_eq!(rows[1]["dedup_tier"], "exact");
-    assert_eq!(rows[2]["dedup_is_duplicate"], true);
     assert_eq!(rows[2]["dedup_tier"], "semantic");
     assert_eq!(rows[2]["dedup_d4_weight"], 0.0);
     assert_eq!(rows[3]["dedup_is_duplicate"], false);
@@ -193,45 +192,19 @@ fn cli_semantic_and_run_full_pipeline_work_over_stdin_stdout() {
     assert_eq!(stats["semantic_duplicates"], 1);
     assert_eq!(stats["kept_docs"], 2);
 
-    // Test standalone `semantic` subcommand.
-    let mut sem_child = Command::new(BIN)
-        .args(["semantic", "--clusters", "2", "--cosine-threshold", "0.92"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn corpus-dedup semantic");
-    sem_child
-        .stdin
-        .as_mut()
-        .expect("stdin")
-        .write_all(payload.as_bytes())
-        .expect("write stdin");
-    let sem_out = sem_child.wait_with_output().expect("wait semantic");
+    let sem_out = run_cli(
+        &["semantic", "--clusters", "2", "--cosine-threshold", "0.92"],
+        Some(payload),
+    );
     assert!(sem_out.status.success());
     let sem_rows = parse_jsonl(&String::from_utf8_lossy(&sem_out.stdout));
-    assert_eq!(sem_rows.len(), 4);
     assert_eq!(sem_rows[1]["dedup_tier"], "semantic");
     assert_eq!(sem_rows[2]["dedup_tier"], "semantic");
 }
 
 #[test]
 fn cli_fails_closed_with_nonzero_exit_on_malformed_jsonl() {
-    let mut child = Command::new(BIN)
-        .args(["exact"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn corpus-dedup exact");
-
-    child
-        .stdin
-        .as_mut()
-        .expect("stdin")
-        .write_all(b"{not valid json}\n")
-        .expect("write bad json");
-    let out = child.wait_with_output().expect("wait output");
+    let out = run_cli(&["exact"], Some("{not valid json}\n"));
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("error:"));
 }

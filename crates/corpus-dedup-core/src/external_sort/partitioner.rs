@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
 use crate::error::Result;
+use crate::util::fast_range;
 
 use super::codec::FixedRecord;
 use super::config::{SpillConfig, SpillStats};
@@ -145,10 +146,7 @@ impl<R: FixedRecord> ExternalBucketSorter<R> {
 
     #[inline]
     fn partition_of(&self, record: &R) -> usize {
-        // Route using high bits of `partition_hash` mixed into `0..num_partitions` via Lemire's
-        // fast range reduction (zero division, preserves top-bit locality).
-        let h = record.partition_hash();
-        (((h as u128) * (self.config.num_partitions as u128)) >> 64) as usize
+        fast_range(record.partition_hash(), self.config.num_partitions)
     }
 
     fn ensure_temp_dir(&mut self) -> Result<&Path> {
@@ -176,8 +174,8 @@ impl<R: FixedRecord> ExternalBucketSorter<R> {
         // Sort staging buffer by `(partition_id, record)` so each partition is written in one
         // contiguous sequential burst with at most a single open file descriptor at a time.
         self.buffer.sort_unstable_by(|a, b| {
-            let pa = (((a.partition_hash() as u128) * (num_partitions as u128)) >> 64) as usize;
-            let pb = (((b.partition_hash() as u128) * (num_partitions as u128)) >> 64) as usize;
+            let pa = fast_range(a.partition_hash(), num_partitions);
+            let pb = fast_range(b.partition_hash(), num_partitions);
             pa.cmp(&pb).then_with(|| a.cmp(b))
         });
 
@@ -269,38 +267,11 @@ fn partition_file_path(dir: &Path, part_id: usize) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    use more_asserts::{assert_ge, assert_gt};
+
     use super::ExternalBucketSorter;
-    use crate::external_sort::{FixedRecord, SpillConfig};
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-    struct TestPair {
-        key: u64,
-        doc: u32,
-    }
-
-    impl FixedRecord for TestPair {
-        const BYTE_LEN: usize = 12;
-
-        fn partition_hash(&self) -> u64 {
-            self.key
-        }
-
-        fn encode(&self, dst: &mut [u8]) {
-            dst[0..8].copy_from_slice(&self.key.to_le_bytes());
-            dst[8..12].copy_from_slice(&self.doc.to_le_bytes());
-        }
-
-        fn decode(src: &[u8]) -> Self {
-            let mut k = [0_u8; 8];
-            let mut d = [0_u8; 4];
-            k.copy_from_slice(&src[0..8]);
-            d.copy_from_slice(&src[8..12]);
-            Self {
-                key: u64::from_le_bytes(k),
-                doc: u32::from_le_bytes(d),
-            }
-        }
-    }
+    use crate::external_sort::codec::TestRecord;
+    use crate::external_sort::SpillConfig;
 
     #[test]
     fn multi_flush_and_kway_merge_produce_exact_grouped_sorted_records() {
@@ -318,10 +289,10 @@ mod tests {
             } else {
                 (i as u64 % 29).wrapping_mul(0x9E37_79B9_7F4A_7C15)
             };
-            input.push(TestPair { key, doc: 300 - i });
+            input.push(TestRecord { key, doc: 300 - i });
         }
 
-        let mut sorter = ExternalBucketSorter::<TestPair>::new(cfg).expect("valid sorter");
+        let mut sorter = ExternalBucketSorter::<TestRecord>::new(cfg).expect("valid sorter");
         sorter.extend(input.iter().copied()).expect("ingest");
 
         let mut out = Vec::new();
@@ -333,13 +304,10 @@ mod tests {
             .expect("finish sorted");
 
         assert_eq!(stats.records_ingested, input.len());
-        assert!(
-            stats.flush_count > 5,
-            "expected multiple spills, got {}",
-            stats.flush_count
-        );
-        assert!(
-            stats.merge_runs_created > 0,
+        assert_gt!(stats.flush_count, 5, "expected multiple spills");
+        assert_gt!(
+            stats.merge_runs_created,
+            0,
             "expected k-way merge on skewed partition"
         );
         assert_eq!(out.len(), input.len());
@@ -347,11 +315,11 @@ mod tests {
         // Verify equal keys arrive contiguously and in strictly ascending doc order,
         // and multiset matches input identically.
         let mut seen_keys = std::collections::HashSet::new();
-        let mut prev: Option<TestPair> = None;
+        let mut prev: Option<TestRecord> = None;
         for &rec in &out {
             if let Some(p) = prev {
                 if rec.key == p.key {
-                    assert!(rec.doc >= p.doc, "same-key records not sorted ascending");
+                    assert_ge!(rec.doc, p.doc, "same-key records not sorted ascending");
                 } else {
                     assert!(
                         seen_keys.insert(p.key),
