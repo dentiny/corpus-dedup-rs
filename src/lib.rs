@@ -4,6 +4,7 @@
 //! spanning exact hashing, fuzzy MinHash + LSH with bounded-memory external partitioning,
 //! and semantic embedding deduplication.
 
+pub mod cli_common;
 pub mod pipeline;
 
 pub use corpus_dedup_core as core;
