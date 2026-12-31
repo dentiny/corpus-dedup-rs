@@ -1,4 +1,4 @@
-//! Built-in [`WinnerPolicy`] implementations and serializable policy selector.
+//! Serializable enum selecting one of the built-in [`WinnerPolicy`] implementations.
 
 use std::cmp::Ordering;
 
@@ -6,49 +6,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::dedup::DocMeta;
 
+use super::highest_quality::HighestQuality;
+use super::longest_doc::LongestDoc;
+use super::lowest_id::LowestId;
 use super::winner::WinnerPolicy;
-
-/// Prefers the document with the smallest [`DocId`](crate::dedup::DocId).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct LowestId;
-
-impl WinnerPolicy for LowestId {
-    #[inline]
-    fn compare(&self, candidate: &DocMeta, incumbent: &DocMeta) -> Ordering {
-        incumbent.id.cmp(&candidate.id)
-    }
-}
-
-/// Prefers the document with the highest `quality_score`.
-///
-/// A document with `Some(score)` always beats one with `None`. Finite scores are
-/// compared with [`f32::total_cmp`], and ties fall back to lowest [`DocId`](crate::dedup::DocId).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct HighestQuality;
-
-impl WinnerPolicy for HighestQuality {
-    #[inline]
-    fn compare(&self, candidate: &DocMeta, incumbent: &DocMeta) -> Ordering {
-        match (candidate.quality_score, incumbent.quality_score) {
-            (Some(c), Some(i)) => c.total_cmp(&i),
-            (Some(_), None) => Ordering::Greater,
-            (None, Some(_)) => Ordering::Less,
-            (None, None) => Ordering::Equal,
-        }
-    }
-}
-
-/// Prefers the document with the largest `byte_len`, breaking ties by lowest
-/// [`DocId`](crate::dedup::DocId).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct LongestDoc;
-
-impl WinnerPolicy for LongestDoc {
-    #[inline]
-    fn compare(&self, candidate: &DocMeta, incumbent: &DocMeta) -> Ordering {
-        candidate.byte_len.cmp(&incumbent.byte_len)
-    }
-}
 
 /// Serializable enum selecting one of the built-in [`WinnerPolicy`] implementations.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -76,58 +37,9 @@ impl WinnerPolicy for BuiltInPolicy {
 
 #[cfg(test)]
 mod tests {
-    use super::{BuiltInPolicy, HighestQuality, LongestDoc, LowestId};
+    use super::BuiltInPolicy;
     use crate::dedup::{DocId, DocMeta};
     use crate::policy::WinnerPolicy;
-
-    #[test]
-    fn lowest_id_selects_smallest_doc_id() {
-        let members = [
-            DocMeta::new(DocId(30), 500),
-            DocMeta::new(DocId(5), 10),
-            DocMeta::new(DocId(12), 900),
-        ];
-        let winner = LowestId.select_winner(&members).expect("non-empty cluster");
-        assert_eq!(winner.id, DocId(5));
-    }
-
-    #[test]
-    fn highest_quality_prefers_scored_and_breaks_ties_deterministically() {
-        let a = DocMeta::new(DocId(10), 100);
-        let b = DocMeta::new(DocId(20), 50).with_quality_score(0.75);
-        let c = DocMeta::new(DocId(3), 25).with_quality_score(0.90);
-        let d = DocMeta::new(DocId(1), 200).with_quality_score(0.90);
-
-        let order_1 = [a, b, c, d];
-        let order_2 = [d, c, b, a];
-        let order_3 = [b, d, a, c];
-
-        assert_eq!(
-            HighestQuality.select_winner(&order_1).map(|m| m.id),
-            Some(DocId(1))
-        );
-        assert_eq!(
-            HighestQuality.select_winner(&order_2).map(|m| m.id),
-            Some(DocId(1))
-        );
-        assert_eq!(
-            HighestQuality.select_winner(&order_3).map(|m| m.id),
-            Some(DocId(1))
-        );
-    }
-
-    #[test]
-    fn longest_doc_selects_largest_byte_len_with_lowest_id_tiebreak() {
-        let members = [
-            DocMeta::new(DocId(9), 120),
-            DocMeta::new(DocId(4), 256),
-            DocMeta::new(DocId(2), 256),
-        ];
-        let winner = LongestDoc
-            .select_winner(&members)
-            .expect("non-empty cluster");
-        assert_eq!(winner.id, DocId(2));
-    }
 
     #[test]
     fn builtin_policy_and_dyn_dispatch_match_concrete_policies() {
@@ -158,6 +70,5 @@ mod tests {
                 .map(|m| m.id),
             Some(DocId(2))
         );
-        assert!(LowestId.select_winner(std::iter::empty()).is_none());
     }
 }
