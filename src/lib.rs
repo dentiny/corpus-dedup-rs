@@ -11,4 +11,9 @@ pub use corpus_dedup_core::{
 };
 pub use corpus_dedup_exact as exact;
 pub use corpus_dedup_exact::{ExactConfig, ExactDeduplicator, HashAlgorithm, NormalizationMode};
+pub use corpus_dedup_fuzzy as fuzzy;
+pub use corpus_dedup_fuzzy::{
+    MersenneMinHasher, MinHashAlgorithm, MinHashConfig, MinHashSignature, MinHasher, OphMinHasher,
+    ShingleMode,
+};
 pub use decontam_norm;
