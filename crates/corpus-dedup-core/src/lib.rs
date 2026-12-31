@@ -2,3 +2,13 @@
 //!
 //! This crate defines the shared non-destructive row-level tagging primitives
 //! used across the exact, fuzzy (MinHash + LSH), semantic, and Arrow layers.
+
+pub mod dedup;
+pub mod error;
+pub mod policy;
+
+pub use dedup::{
+    validate_doc_batch, DedupDecision, DedupTier, Deduplicator, DocId, DocMeta, DocRecord,
+};
+pub use error::{DedupError, Result};
+pub use policy::WinnerPolicy;

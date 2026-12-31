@@ -5,4 +5,8 @@
 //! and semantic embedding deduplication.
 
 pub use corpus_dedup_core as core;
+pub use corpus_dedup_core::{
+    DedupDecision, DedupError, DedupTier, Deduplicator, DocId, DocMeta, DocRecord, Result,
+    WinnerPolicy,
+};
 pub use decontam_norm;
