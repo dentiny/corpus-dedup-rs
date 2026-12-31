@@ -1,0 +1,18 @@
+[package]
+name = "corpus-dedup-exact"
+description = "Tier 1 exact 128-bit deduplication (XXH3-128 / BLAKE3) for corpus-dedup-rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+blake3.workspace = true
+corpus-dedup-core.workspace = true
+decontam-norm.workspace = true
+rayon.workspace = true
+serde.workspace = true
+xxhash-rust.workspace = true
