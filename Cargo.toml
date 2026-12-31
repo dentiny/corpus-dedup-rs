@@ -4,6 +4,7 @@ members = [
     ".",
     "crates/corpus-dedup-core",
     "crates/corpus-dedup-exact",
+    "crates/corpus-dedup-fuzzy",
 ]
 
 [workspace.package]
@@ -18,6 +19,7 @@ categories = ["algorithms", "text-processing", "data-structures"]
 [workspace.dependencies]
 corpus-dedup-core = { path = "crates/corpus-dedup-core", version = "0.1.0" }
 corpus-dedup-exact = { path = "crates/corpus-dedup-exact", version = "0.1.0" }
+corpus-dedup-fuzzy = { path = "crates/corpus-dedup-fuzzy", version = "0.1.0" }
 decontam-norm = "0.1.0"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 blake3 = "1.8"
@@ -42,4 +44,5 @@ categories.workspace = true
 [dependencies]
 corpus-dedup-core.workspace = true
 corpus-dedup-exact.workspace = true
+corpus-dedup-fuzzy.workspace = true
 decontam-norm.workspace = true

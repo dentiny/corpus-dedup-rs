@@ -68,11 +68,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "corpus-dedup-fuzzy"
+version = "0.1.0"
+dependencies = [
+ "corpus-dedup-core",
+ "decontam-norm",
+ "rayon",
+ "serde",
+ "xxhash-rust",
+]
+
+[[package]]
 name = "corpus-dedup-rs"
 version = "0.1.0"
 dependencies = [
  "corpus-dedup-core",
  "corpus-dedup-exact",
+ "corpus-dedup-fuzzy",
  "decontam-norm",
 ]
 
