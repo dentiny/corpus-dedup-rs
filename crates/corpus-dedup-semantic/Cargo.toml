@@ -1,0 +1,15 @@
+[package]
+name = "corpus-dedup-semantic"
+description = "Tier 3 semantic deduplication (SIMD spherical K-Means, intra-cluster cosine dedup, and D4 weights) for corpus-dedup-rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+corpus-dedup-core.workspace = true
+rayon.workspace = true
+serde.workspace = true

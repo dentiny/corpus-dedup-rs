@@ -19,4 +19,9 @@ pub use corpus_dedup_fuzzy::{
     MinHashSignature, MinHasher, OphMinHasher, ParallelDsu, SerialDsu, ShingleMode,
     StreamingStarEmitter,
 };
+pub use corpus_dedup_semantic as semantic;
+pub use corpus_dedup_semantic::{
+    cosine_similarity, d4_cluster_weight, dot_f32_8wide, normalize_l2, CentroidTieBreak,
+    KMeansResult, SemanticConfig, SemanticDeduplicator,
+};
 pub use decontam_norm;
