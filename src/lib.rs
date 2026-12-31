@@ -13,8 +13,8 @@ pub use corpus_dedup_exact as exact;
 pub use corpus_dedup_exact::{ExactConfig, ExactDeduplicator, HashAlgorithm, NormalizationMode};
 pub use corpus_dedup_fuzzy as fuzzy;
 pub use corpus_dedup_fuzzy::{
-    BandEntry, BandKey, CandidateEdge, EmissionStats, HotBucketPolicy, LshConfig,
-    MersenneMinHasher, MinHashAlgorithm, MinHashConfig, MinHashSignature, MinHasher, OphMinHasher,
-    ShingleMode,
+    BandEntry, BandKey, CandidateEdge, EmissionStats, FuzzyConfig, FuzzyDeduplicator,
+    HotBucketPolicy, LshConfig, MersenneMinHasher, MinHashAlgorithm, MinHashConfig,
+    MinHashSignature, MinHasher, OphMinHasher, ParallelDsu, SerialDsu, ShingleMode,
 };
 pub use decontam_norm;
