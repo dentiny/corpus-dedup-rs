@@ -1,0 +1,42 @@
+[workspace]
+resolver = "2"
+members = [
+    ".",
+    "crates/corpus-dedup-core",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/dentiny/corpus-dedup-rs"
+homepage = "https://github.com/dentiny/corpus-dedup-rs"
+keywords = ["deduplication", "minhash", "lsh", "nlp", "llm"]
+categories = ["algorithms", "text-processing", "data-structures"]
+
+[workspace.dependencies]
+corpus-dedup-core = { path = "crates/corpus-dedup-core", version = "0.1.0" }
+decontam-norm = "0.1.0"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+blake3 = "1.8"
+rayon = "1.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+clap = { version = "4", features = ["derive"] }
+tempfile = "3"
+
+[package]
+name = "corpus-dedup-rs"
+description = "High-performance CPU MinHash and multi-tier deduplication for LLM pretraining corpora"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+corpus-dedup-core.workspace = true
+decontam-norm.workspace = true

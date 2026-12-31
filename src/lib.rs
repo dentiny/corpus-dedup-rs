@@ -1,0 +1,8 @@
+//! High-performance CPU MinHash and multi-tier deduplication for LLM pretraining corpora.
+//!
+//! `corpus-dedup-rs` provides a non-destructive, row-level tagging deduplication stack
+//! spanning exact hashing, fuzzy MinHash + LSH with bounded-memory external partitioning,
+//! and semantic embedding deduplication.
+
+pub use corpus_dedup_core as core;
+pub use decontam_norm;
