@@ -94,7 +94,17 @@ dependencies = [
  "corpus-dedup-core",
  "corpus-dedup-exact",
  "corpus-dedup-fuzzy",
+ "corpus-dedup-semantic",
  "decontam-norm",
+]
+
+[[package]]
+name = "corpus-dedup-semantic"
+version = "0.1.0"
+dependencies = [
+ "corpus-dedup-core",
+ "rayon",
+ "serde",
 ]
 
 [[package]]
