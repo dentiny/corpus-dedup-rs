@@ -22,28 +22,69 @@ pub struct PipelineConfig {
 
 impl Default for PipelineConfig {
     fn default() -> Self {
+        Self::full()
+    }
+}
+
+impl PipelineConfig {
+    /// Creates a full 3-tier pipeline configuration (`Exact -> Fuzzy -> Semantic`).
+    #[inline]
+    pub fn new() -> Self {
+        Self::full()
+    }
+
+    /// Preset: full 3-tier funnel (`Exact -> Fuzzy -> Semantic`) for high-value long-document
+    /// curation or mid-training / annealing corpora that already carry embeddings.
+    #[inline]
+    pub fn full() -> Self {
         Self {
             exact: Some(ExactConfig::default()),
             fuzzy: Some(FuzzyConfig::default()),
             semantic: Some(SemanticConfig::default()),
         }
     }
-}
 
-impl PipelineConfig {
-    /// Creates a full 3-tier pipeline configuration (`Exact + Fuzzy + Semantic`).
+    /// Preset: `Exact -> Fuzzy` (MinHash + LSH), the standard CPU-only setup for large-scale
+    /// pretraining web corpora without embeddings.
     #[inline]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Creates a text-only 2-tier configuration (`Exact + Fuzzy`, disabling `Semantic`).
-    #[inline]
-    pub fn text_only() -> Self {
+    pub fn exact_and_fuzzy() -> Self {
         Self {
             exact: Some(ExactConfig::default()),
             fuzzy: Some(FuzzyConfig::default()),
             semantic: None,
+        }
+    }
+
+    /// Preset: `Exact -> Semantic` (K-Means + cosine + D4), tailored for SFT, QA, synthetic,
+    /// or short-text datasets with embeddings where word n-gram MinHash is skipped.
+    #[inline]
+    pub fn exact_and_semantic() -> Self {
+        Self {
+            exact: Some(ExactConfig::default()),
+            fuzzy: None,
+            semantic: Some(SemanticConfig::default()),
+        }
+    }
+
+    /// Preset: `Exact` only, for ultra-low-latency ingestion or code/math corpora requiring
+    /// zero fuzzy false positives.
+    #[inline]
+    pub fn exact_only() -> Self {
+        Self {
+            exact: Some(ExactConfig::default()),
+            fuzzy: None,
+            semantic: None,
+        }
+    }
+
+    /// Preset: `Semantic` only (SemDeDup + D4), for corpora already deduplicated lexically
+    /// upstream.
+    #[inline]
+    pub fn semantic_only() -> Self {
+        Self {
+            exact: None,
+            fuzzy: None,
+            semantic: Some(SemanticConfig::default()),
         }
     }
 

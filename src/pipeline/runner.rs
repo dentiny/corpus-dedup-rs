@@ -310,8 +310,9 @@ mod tests {
     }
 
     #[test]
-    fn text_only_pipeline_and_dyn_dispatch_work_without_embeddings() {
-        let pipeline = DedupPipeline::new(PipelineConfig::text_only(), LowestId).expect("valid");
+    fn preset_pipelines_exact_and_fuzzy_and_exact_and_semantic_work_as_configured() {
+        let pipeline =
+            DedupPipeline::new(PipelineConfig::exact_and_fuzzy(), LowestId).expect("valid");
         let dyn_dedup: Box<dyn Deduplicator> = Box::new(pipeline);
         assert_eq!(dyn_dedup.name(), "pipeline");
         assert_eq!(dyn_dedup.tier(), None);
@@ -321,12 +322,41 @@ mod tests {
             DocRecord::from_text(DocId(20), "exact same sentence"),
             DocRecord::from_text(DocId(30), "Something completely unique."),
         ];
-        let decisions = dyn_dedup.deduplicate(&docs).expect("text-only run");
+        let decisions = dyn_dedup.deduplicate(&docs).expect("exact_and_fuzzy run");
         assert_eq!(decisions.len(), 3);
         assert!(!decisions[0].is_duplicate);
         assert!(decisions[1].is_duplicate);
         assert_eq!(decisions[1].tier, Some(DedupTier::Exact));
         assert!(!decisions[2].is_duplicate);
+
+        // `exact_and_semantic` skips Fuzzy and catches exact + semantic duplicates directly.
+        let e1 = [1.0_f32, 0.0, 0.0, 0.0];
+        let e2 = [1.0_f32, 0.0, 0.0, 0.0];
+        let e3 = [0.99_f32, 0.05, 0.0, 0.0];
+        let sft_docs = [
+            DocRecord::from_text(DocId(1), "What is Rust?").with_embedding(&e1),
+            DocRecord::from_text(DocId(2), "what is rust").with_embedding(&e2),
+            DocRecord::from_text(DocId(3), "Explain the Rust programming language.")
+                .with_embedding(&e3),
+        ];
+        let es_cfg = PipelineConfig::exact_and_semantic().with_semantic(Some(
+            SemanticConfig::new()
+                .with_num_clusters(1)
+                .with_cosine_threshold(0.92),
+        ));
+        assert!(es_cfg.fuzzy.is_none());
+        let es_out = DedupPipeline::new(es_cfg, LowestId)
+            .expect("valid exact_and_semantic")
+            .run(&sft_docs)
+            .expect("exact_and_semantic run");
+        assert_eq!(es_out.stats.exact_duplicates, 1);
+        assert_eq!(es_out.stats.fuzzy_duplicates, 0);
+        assert_eq!(es_out.stats.semantic_duplicates, 1);
+        assert_eq!(es_out.stats.kept_docs, 1);
+
+        // Verify remaining single-tier presets construct and validate cleanly.
+        assert!(PipelineConfig::exact_only().validate().is_ok());
+        assert!(PipelineConfig::semantic_only().validate().is_ok());
 
         // Empty batch returns empty output.
         let default_pipe = DedupPipeline::<BuiltInPolicy>::default();
