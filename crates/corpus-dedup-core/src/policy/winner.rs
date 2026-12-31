@@ -82,3 +82,41 @@ impl<T: WinnerPolicy + ?Sized> WinnerPolicy for Box<T> {
         (**self).compare(candidate, incumbent)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::cmp::Ordering;
+
+    use super::WinnerPolicy;
+    use crate::dedup::{DocId, DocMeta};
+
+    struct AlwaysTiePolicy;
+
+    impl WinnerPolicy for AlwaysTiePolicy {
+        fn compare(&self, _candidate: &DocMeta, _incumbent: &DocMeta) -> Ordering {
+            Ordering::Equal
+        }
+    }
+
+    #[test]
+    fn tie_breaking_is_deterministic_and_trait_is_dyn_compatible() {
+        let members = [
+            DocMeta::new(DocId(40), 100),
+            DocMeta::new(DocId(7), 100),
+            DocMeta::new(DocId(25), 100),
+        ];
+
+        let dyn_policy: Box<dyn WinnerPolicy> = Box::new(AlwaysTiePolicy);
+        let dyn_ref: &dyn WinnerPolicy = dyn_policy.as_ref();
+
+        assert_eq!(
+            dyn_policy.select_winner(&members).map(|m| m.id),
+            Some(DocId(7))
+        );
+        assert_eq!(
+            dyn_ref.select_winner_slice(&members).map(|m| m.id),
+            Some(DocId(7))
+        );
+        assert!(AlwaysTiePolicy.select_winner(std::iter::empty()).is_none());
+    }
+}
