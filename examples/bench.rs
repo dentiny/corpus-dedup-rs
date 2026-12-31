@@ -12,28 +12,19 @@ use corpus_dedup_rs::{
     CandidateEdge, Deduplicator, DocId, DocMeta, DocRecord, ExactConfig, ExactDeduplicator,
     FuzzyConfig, FuzzyDeduplicator, HashAlgorithm, HighestQuality, LowestId, MinHashAlgorithm,
     MinHashConfig, MinHasher, NormalizationMode, ParallelDsu, SemanticConfig, SemanticDeduplicator,
-    SerialDsu, ShingleMode, SpillConfig,
+    SerialDsu, ShingleMode, SpillConfig, SplitMix64,
 };
 use rayon::prelude::*;
 
-fn splitmix64(state: &mut u64) -> u64 {
-    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    let mut z = *state;
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
-}
-
 fn generate_corpus(num_docs: usize, words_per_doc: usize, dup_clusters: usize) -> Vec<String> {
     let vocab: Vec<String> = (0..4_096).map(|i| format!("tok{i:04}")).collect();
-    let mut rng = 0xCAFE_BABE_1234_5678_u64;
+    let mut rng = SplitMix64::new(0xCAFE_BABE_1234_5678);
 
     let mut templates = Vec::with_capacity(dup_clusters);
     for _ in 0..dup_clusters {
         let mut words = Vec::with_capacity(words_per_doc);
         for _ in 0..words_per_doc {
-            let idx = (splitmix64(&mut rng) as usize) % vocab.len();
-            words.push(vocab[idx].as_str());
+            words.push(vocab[rng.next_index(vocab.len())].as_str());
         }
         templates.push(words.join(" "));
     }
@@ -47,8 +38,7 @@ fn generate_corpus(num_docs: usize, words_per_doc: usize, dup_clusters: usize) -
         } else {
             let mut words = Vec::with_capacity(words_per_doc);
             for _ in 0..words_per_doc {
-                let idx = (splitmix64(&mut rng) as usize) % vocab.len();
-                words.push(vocab[idx].as_str());
+                words.push(vocab[rng.next_index(vocab.len())].as_str());
             }
             docs.push(words.join(" "));
         }
@@ -215,11 +205,11 @@ fn bench_minhash(label: &str, texts: &[String]) {
 fn bench_dsu() {
     const N: usize = 500_000;
     const E: usize = 1_000_000;
-    let mut rng = 0x1234_5678_9ABC_DEF0_u64;
+    let mut rng = SplitMix64::new(0x1234_5678_9ABC_DEF0);
     let mut edges = Vec::with_capacity(E);
     for _ in 0..E {
-        let a = (splitmix64(&mut rng) as usize % N) as u32;
-        let b = (splitmix64(&mut rng) as usize % N) as u32;
+        let a = rng.next_index(N) as u32;
+        let b = rng.next_index(N) as u32;
         edges.push(CandidateEdge::new(a, b));
     }
 
@@ -338,11 +328,11 @@ fn bench_semantic() {
     const DIM: usize = 256;
     const K: usize = 64;
 
-    let mut rng = 0x5EED_F00D_u64;
+    let mut rng = SplitMix64::new(0x5EED_F00D);
     let mut centers = vec![vec![0.0_f32; DIM]; K];
     for center in &mut centers {
         for x in center.iter_mut() {
-            *x = ((splitmix64(&mut rng) >> 40) as f32 / (1_u64 << 24) as f32) - 0.5;
+            *x = rng.next_f64() as f32 - 0.5;
         }
     }
 
@@ -352,10 +342,7 @@ fn bench_semantic() {
         let noise = if i % 4 == 0 { 0.01_f32 } else { 0.25_f32 };
         let v: Vec<f32> = base
             .iter()
-            .map(|&c| {
-                let jitter = ((splitmix64(&mut rng) >> 40) as f32 / (1_u64 << 24) as f32) - 0.5;
-                c + noise * jitter
-            })
+            .map(|&c| c + noise * (rng.next_f64() as f32 - 0.5))
             .collect();
         embs.push(v);
     }

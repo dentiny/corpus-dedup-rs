@@ -4,8 +4,9 @@
 use std::collections::HashMap;
 
 use corpus_dedup_core::{
-    validate_doc_batch, BuiltInPolicy, DedupDecision, DedupError, DedupTier, Deduplicator,
-    DocRecord, ExternalBucketSorter, FixedRecord, Result, SpillConfig, WinnerPolicy,
+    assign_cluster_decisions, check_u32_capacity, init_unique_decisions, validate_doc_batch,
+    BuiltInPolicy, DedupDecision, DedupTier, Deduplicator, DocRecord, ExternalBucketSorter,
+    FixedRecord, Result, SpillConfig, WinnerPolicy,
 };
 use rayon::prelude::*;
 
@@ -151,12 +152,7 @@ impl<P: WinnerPolicy> ExactDeduplicator<P> {
         docs: &[DocRecord<'_>],
         spill_config: &SpillConfig,
     ) -> Result<Vec<DedupDecision>> {
-        if docs.len() > u32::MAX as usize {
-            return Err(DedupError::CapacityExceeded {
-                count: docs.len(),
-                max: u32::MAX as usize,
-            });
-        }
+        check_u32_capacity(docs.len())?;
 
         let mut sorter = ExternalBucketSorter::<ExactRecord>::new(spill_config.clone())?;
         let chunk_size = sorter.max_buffer_records().max(16);
@@ -172,46 +168,33 @@ impl<P: WinnerPolicy> ExactDeduplicator<P> {
             }
         }
 
-        let mut decisions: Vec<DedupDecision> = docs
-            .iter()
-            .map(|doc| DedupDecision::unique(doc.meta.id))
-            .collect();
-
+        let mut decisions = init_unique_decisions(docs);
         let mut current_digest: Option<u128> = None;
         let mut group_indices: Vec<usize> = Vec::new();
         let policy = &self.policy;
 
-        let flush_group = |indices: &mut Vec<usize>, decisions: &mut [DedupDecision]| {
-            if indices.len() >= 2 {
-                let mut winner_idx = indices[0];
-                for &cand in &indices[1..] {
-                    if policy.is_better(&docs[cand].meta, &docs[winner_idx].meta) {
-                        winner_idx = cand;
-                    }
-                }
-                let winner_id = docs[winner_idx].meta.id;
-                let cluster_id = winner_id.as_u64();
-                for &idx in indices.iter() {
-                    let doc_id = docs[idx].meta.id;
-                    decisions[idx] = if idx == winner_idx {
-                        DedupDecision::representative(doc_id, cluster_id)
-                    } else {
-                        DedupDecision::duplicate(doc_id, DedupTier::Exact, cluster_id, winner_id)
-                    };
-                }
-            }
-            indices.clear();
-        };
-
         sorter.finish_sorted(|rec| {
             if current_digest != Some(rec.digest) {
-                flush_group(&mut group_indices, &mut decisions);
+                assign_cluster_decisions(
+                    &group_indices,
+                    docs,
+                    DedupTier::Exact,
+                    policy,
+                    &mut decisions,
+                );
+                group_indices.clear();
                 current_digest = Some(rec.digest);
             }
             group_indices.push(rec.doc_index as usize);
             Ok(())
         })?;
-        flush_group(&mut group_indices, &mut decisions);
+        assign_cluster_decisions(
+            &group_indices,
+            docs,
+            DedupTier::Exact,
+            policy,
+            &mut decisions,
+        );
 
         Ok(decisions)
     }
@@ -243,8 +226,8 @@ impl<P: WinnerPolicy> Deduplicator for ExactDeduplicator<P> {
 #[cfg(test)]
 mod tests {
     use corpus_dedup_core::{
-        BuiltInPolicy, DedupError, DedupTier, Deduplicator, DocId, DocRecord, HighestQuality,
-        LongestDoc, LowestId, SpillConfig,
+        validate_decisions, BuiltInPolicy, DedupError, DedupTier, Deduplicator, DocId, DocRecord,
+        HighestQuality, LongestDoc, LowestId, SpillConfig,
     };
 
     use super::ExactDeduplicator;
@@ -260,10 +243,7 @@ mod tests {
         ];
 
         let decisions = dedup.deduplicate(&docs).expect("exact dedup succeeds");
-        assert_eq!(decisions.len(), 3);
-        for d in &decisions {
-            assert!(d.validate().is_ok());
-        }
+        validate_decisions(&docs, &decisions).expect("valid aligned decisions");
 
         // DocId(2) wins the duplicate cluster under LowestId.
         assert_eq!(decisions[0].doc_id, DocId(10));

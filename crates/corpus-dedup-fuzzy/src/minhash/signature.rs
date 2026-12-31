@@ -64,14 +64,19 @@ impl MinHashSignature {
 
 #[cfg(test)]
 mod tests {
+    use more_asserts::assert_lt;
+
     use super::MinHashSignature;
 
     #[test]
     fn estimate_jaccard_computes_exact_lane_agreement_and_validates_lengths() {
         let a = MinHashSignature::new(vec![1, 2, 3, 4]);
         let b = MinHashSignature::new(vec![1, 9, 3, 8]);
-        assert!((a.estimate_jaccard(&b).expect("same length") - 0.5).abs() < 1e-12);
-        assert!((a.estimate_jaccard(&a).expect("self") - 1.0).abs() < 1e-12);
+        assert_lt!(
+            (a.estimate_jaccard(&b).expect("same length") - 0.5).abs(),
+            1e-12
+        );
+        assert_lt!((a.estimate_jaccard(&a).expect("self") - 1.0).abs(), 1e-12);
 
         let mismatch = MinHashSignature::new(vec![1, 2]);
         assert!(a.estimate_jaccard(&mismatch).is_err());

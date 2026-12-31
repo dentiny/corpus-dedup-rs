@@ -2,47 +2,132 @@
 
 High-performance CPU **Exact**, **Fuzzy (MinHash + LSH + Parallel DSU)**, and **Semantic (Spherical K-Means + Cosine + D4)** deduplication in Rust—built for LLM pretraining and post-training corpora with **bounded-RAM NVMe out-of-core sorting**, **non-destructive row-level tagging**, and **zero-copy Apache Arrow v59** integration.
 
-## Design Philosophy: Non-Destructive 3-Tier Funnel
+---
 
-Rather than physically deleting rows, every deduplicator emits a **1:1 row-aligned** `DedupDecision` per input document:
+## Core Paradigm: Non-Destructive Row-Level Tagging
 
-- `dedup_is_duplicate: bool` — whether the document is flagged as a duplicate
-- `dedup_tier: Option<DedupTier>` — earliest tier that caught the duplicate (`exact` > `fuzzy` > `semantic`; `None` for kept representatives)
-- `dedup_cluster_id: u64` — canonical cluster ID (unified across tiers to the final surviving representative)
-- `duplicate_of: Option<u64>` — surviving representative `DocId` elected via a deterministic `WinnerPolicy` (`LowestId`, `HighestQuality`, `LongestDoc`, or custom trait impl)
-- `dedup_d4_weight: Option<f32>` — optional D4 cluster-density reweighting factor in `(0.0, 1.0]` for downstream diversity-aware sampling
+Instead of physically deleting rows, every deduplicator preserves **1:1 positional alignment** with the input and emits a standard `DedupDecision` for every document:
 
-Only surviving representatives advance down the funnel (`Exact -> Fuzzy -> Semantic`), and every tier is independently toggleable via `PipelineConfig` presets (`exact_and_fuzzy()`, `exact_and_semantic()`, `full()`, `exact_only()`, `semantic_only()`).
+| Output Field | Type | Meaning |
+|---|---|---|
+| `dedup_is_duplicate` | `bool` | `true` if flagged as a duplicate of a surviving representative |
+| `dedup_tier` | `Option<DedupTier>` | Earliest tier that caught the duplicate (`exact` > `fuzzy` > `semantic`); `None` for kept representatives |
+| `dedup_cluster_id` | `u64` | Canonical duplicate cluster ID (unified across tiers to the final surviving representative's `DocId`) |
+| `duplicate_of` | `Option<u64>` | Surviving representative `DocId` when `is_duplicate == true`; `None` otherwise |
+| `dedup_d4_weight` | `Option<f32>` | Optional D4 cluster-density reweighting factor in `(0.0, 1.0]` for downstream diversity sampling (`0.0` for duplicates, `None` when semantic weighting is not run) |
 
-## Algorithm Overview
+This makes downstream integration frictionless—whether updating columns in Lance / Apache Arrow tables, inspecting cluster distributions, or applying D4 rejection/importance sampling in a training DataLoader.
 
-### Tier 1 — Exact Deduplication (`corpus-dedup-exact`)
-- Computes **128-bit digests** (`XXH3-128` or `BLAKE3`) to eliminate 64-bit birthday-paradox collisions at billion-document scale.
-- Supports Unicode text normalization (`decontam-norm::normalize_text`), line-break-resilient `compact_alnum`, and zero-allocation `Raw` byte hashing.
-- Uses a two-pass winner map (`HashMap<u128, usize>`) with zero per-cluster `Vec` allocations and Rayon parallel hashing.
+---
 
-### Tier 2 — Fuzzy Near-Duplicate Detection (`corpus-dedup-fuzzy`)
-1. **Zero-Copy Shingling**: Reuses `decontam-norm::TokenizedText::ngram_hashes(k)` (word n-grams) or UTF-8-safe character n-grams. Documents shorter than `k` return `None` and skip Fuzzy cleanly rather than colliding on sentinel signatures.
-2. **Fast MinHash Sketching**:
-   - **Mersenne \(2^{61}-1\) Universal MinHash**: Deterministic `SplitMix64` coefficients, bijective `mix64` avalanche + single pre-reduction modulo \(P = 2^{61}-1\) (guaranteeing overflow-free `u128` multiply-add with zero hardware division instructions), and 8-wide unrolled lanes.
-   - **One-Permutation Hashing (OPH + Optimal Densification)**: Reduces per-document sketching complexity from \(O(L \cdot K)\) to \(O(L + K)\) with deterministic probe-based densification for sparse documents (Shrivastava, 2017).
-3. **LSH Banding & Star-Graph Edge Emission**:
-   - Slices \(K = b \times r\) signatures into \(b\) bands of \(r\) rows (`band_id`-seeded `XXH3-64`) with automatic S-curve `(b, r)` grid solver (`LshConfig::from_threshold`) minimizing false-positive + false-negative area under \(P(J) = 1 - (1 - J^r)^b\).
-   - Emits only \(k - 1\) **star-graph edges** `(min_id, other_id)` per bucket instead of \(\binom{k}{2}\) clique edges, paired with configurable hotspot-bucket protection (`HotBucketPolicy::Truncate` / `Skip`).
-4. **Lock-Free Parallel Union-Find & Non-Transitive Rescue**:
-   - Packs `(parent: u32, rank: u32)` into flat `Vec<AtomicU64>` for mutex-free Anderson–Woll CAS `union` across Rayon threads (strict `(rank, id)` ordering prevents cycles).
-   - Optional **Non-Transitive Rescue** re-verifies cluster members against elected representatives using MinHash-estimated Jaccard similarity, breaking false `A ≈ B, B ≈ C` transitive chains.
+## Supported Winner Policies (`WinnerPolicy`)
 
-### Bounded-RAM Out-of-Core Scaling (`corpus-dedup-core::external_sort`)
-- Both `ExactDeduplicator` and `FuzzyDeduplicator` support `SpillConfig` (`memory_budget_bytes`, `spill_dir`, `num_partitions`).
-- Fixed-width binary records (`20 B` exact digests, `14 B` LSH band entries) are staged up to the RAM budget, sorted by `(partition_id, record)`, and flushed one shard file at a time (at most 1 open file descriptor during writes, avoiding `EMFILE`).
-- Oversized skewed partitions automatically fall back to sorted runs + k-way min-heap streaming merge; temporary shards clean up automatically via `TempDir`. Out-of-core output matches full in-memory mode 100% identically.
+Whenever multiple documents are grouped into the same duplicate cluster, a **`WinnerPolicy`** decides which single document survives as the cluster representative (`is_duplicate = false`) while all other members are marked as duplicates pointing to it.
 
-### Tier 3 — Semantic Deduplication & D4 Weighting (`corpus-dedup-semantic`)
-- L2-normalizes embeddings (fail-closed on dimension mismatch, zero norm, or `NaN`/`Inf`), then clusters into \(K\) macro-clusters using deterministic spherical **K-Means++** (Lloyd or Mini-Batch).
-- Performs Rayon-parallel intra-cluster greedy cosine deduplication (`>= cosine_threshold`, default `0.92`) using 8-wide SIMD-friendly `f32` dot products—naturally non-transitive with zero \(c \times c\) matrix allocation.
-- Emits inverse-density **D4** weights (`cluster_size^(-alpha)`) for downstream sampling diversification.
+Every policy uses **deterministic lowest-`DocId` final tie-breaking**, guaranteeing byte-for-byte identical outputs across thread counts, input permutations, and in-memory vs. out-of-core spill runs.
+
+| Policy | How It Chooses the Survivor | Typical Use Case |
+|---|---|---|
+| **`LowestId`** | Keeps the document with the smallest `DocId` | Fastest default; deterministic first-seen deduplication when no quality metadata exists |
+| **`HighestQuality`** | Keeps the document with the highest `DocMeta.quality_score` (`Some(s)` beats `None`; finite `f32::total_cmp`; ties break by lowest `DocId`) | Pretraining curation where an upstream model/heuristic already scored documents (e.g., FineWeb-Edu classifier, DCLM FastText probability, negative KenLM perplexity, or source priority weights so Wikipedia beats a scraper mirror) |
+| **`LongestDoc`** | Keeps the document with the largest `byte_len` (ties break by lowest `DocId`) | Retaining the most complete version of a web page instead of a truncated snippet or preview |
+| **`BuiltInPolicy`** | Serializable enum (`lowest_id` / `highest_quality` / `longest_doc`) dispatching to the three built-in policies | CLI flags and JSON/TOML pipeline configuration |
+| **Custom `impl WinnerPolicy`** | Implement `fn compare(&self, candidate: &DocMeta, incumbent: &DocMeta) -> Ordering` on your own type | Composite scoring rules (e.g., quality threshold + length or domain priority) |
+
+> **Where does `quality_score` come from?** `corpus-dedup-rs` intentionally stays free of ML model inference dependencies. Upstream scoring pipelines (FastText classifiers, small encoder quality models, KenLM perplexity, or rule-based heuristics) write a scalar `quality_score: f32` column, which `HighestQuality` consumes directly.
+
+---
+
+## Supported Deduplicators & How Each One Works
+
+### 1. Tier 1 — Exact Deduplication (`corpus-dedup-exact`)
+
+**What it catches:** Exact copies and formatting-only variants (case changes, extra whitespace, punctuation differences, or soft line-break reflows).
+
+**How it works:**
+1. **Preprocessing (`NormalizationMode`)**:
+   - `Normalized` *(default)*: Unicode lowercase, punctuation-to-space, collapsed whitespace via `decontam-norm::normalize_text`.
+   - `CompactAlnum`: Alphanumeric-only lowercase stream (`decontam-norm::compact_alnum`) resilient to PDF/web line-wrap reflows.
+   - `Raw`: Hashes raw UTF-8 bytes directly with zero heap allocation.
+2. **128-bit Fingerprinting (`HashAlgorithm`)**:
+   - `Xxh3_128` *(default)*: SIMD-accelerated 128-bit non-cryptographic digest.
+   - `Blake3`: Cryptographic `BLAKE3` truncated to 128 bits.
+   - Using 128 bits eliminates 64-bit birthday-paradox collisions (~2.7% false collision risk at 1B documents).
+3. **Two-Pass Zero-Allocation Winner Election**:
+   - Digests are computed in parallel via Rayon above `parallel_threshold`.
+   - Pass 1 stores only the single best surviving index per 128-bit digest in `HashMap<u128, usize>` (zero per-cluster `Vec` allocations).
+   - Pass 2 emits 1:1 aligned `DedupDecision`s.
+
+---
+
+### 2. Tier 2 — Fuzzy Near-Duplicate Detection (`corpus-dedup-fuzzy`)
+
+**What it catches:** Near-duplicate web pages with changed dates, headers/footers, ads, boilerplate wrappers, or minor edits—without \(O(N^2)\) pairwise comparisons.
+
+**How it works (4-stage pipeline):**
+
+1. **Zero-Copy Shingling (`ShingleMode`)**:
+   - `WordNgram(k)` *(default `k = 5`)*: Streams `XXH3-64` hashes of sliding word `k`-grams via `decontam-norm::TokenizedText::ngram_hashes` with **zero per-shingle heap allocations**.
+   - `CharNgram(k)`: UTF-8-safe character `k`-gram sliding windows over normalized text (ideal for CJK or non-space-delimited text).
+   - **Short-document guard**: Documents yielding 0 shingles return `None` and skip Fuzzy cleanly, preventing short texts from colliding on identical sentinel signatures.
+
+2. **MinHash Sketching (`MinHashSketcher` trait)**:
+   Compresses each document's arbitrary-size shingle set into a fixed-length signature of \(K\) integers (default `K = 260`) such that the fraction of matching lanes between two signatures is an unbiased estimator of their exact Jaccard similarity \(J(A, B) = |A \cap B| / |A \cup B|\):
+   - **`MersenneMinHasher` (`MinHashAlgorithm::Universal`, \(O(L \cdot K)\))**: Evaluates \(h_i(x) = (a_i \cdot (\text{mix64}(x) \bmod P) + b_i) \bmod P\) with Mersenne prime \(P = 2^{61} - 1\). Pre-reducing each shingle once modulo \(P\) keeps every product strictly below \(P^2\), replacing 20–40 cycle hardware division with bit-shifts + addition, while 8-wide unrolled lanes exploit CPU instruction-level parallelism.
+   - **`OphMinHasher` (`MinHashAlgorithm::OnePermutation`, \(O(L + K)\))**: Assigns each shingle to a single bin in `0..K` in one pass, retaining the per-bin minimum and filling empty bins via deterministic **Optimal Densification** (Shrivastava, 2017). Delivers 3–5×+ speedups on medium and long documents.
+
+3. **LSH Banding & Star-Graph Edge Emission (`lsh/`)**:
+   - Splits each \(K\)-length signature into \(b\) bands of \(r\) rows (default `20 × 13 = 260`, target Jaccard `~0.80`) and hashes each band with `band_id`-seeded `XXH3-64` into compact 16-byte sortable `BandEntry(band_id, bucket_hash, doc_index)` records.
+   - `LshConfig::from_threshold(target_jaccard, num_hashes)` automatically grid-searches the steepest `(b, r)` pair minimizing false-positive + false-negative area under the S-curve \(P(\text{candidate}) = 1 - (1 - J^r)^b\).
+   - Sorting `BandEntry` groups colliding documents without per-bucket `Vec` allocations. For a bucket of size \(k\), the emitter outputs only \(k - 1\) **star-graph edges** `(min_id, other_id)` instead of \(\binom{k}{2}\) clique edges—mathematically identical for connected components while preventing quadratic blow-up.
+   - **Hot-bucket protection**: Buckets exceeding `max_bucket_size` (e.g., boilerplate 404 pages) are deterministically bounded via `HotBucketPolicy::Truncate` or `HotBucketPolicy::Skip`.
+
+4. **Union-Find Connected Components & Non-Transitive Rescue (`dsu/`, `rescue.rs`)**:
+   - **`SerialDsu`** (5 bytes/doc flat arrays) for small batches and out-of-core streaming; **`ParallelDsu`** (`Vec<AtomicU64>` packing `(parent: u32, rank: u32)`) for mutex-free concurrent Anderson–Woll CAS `union` across Rayon threads (strict `(rank, id)` ordering makes cycles impossible).
+   - **Optional Non-Transitive Rescue**: Because Union-Find is transitive, an `A ≈ B, B ≈ C` chain can occasionally merge dissimilar endpoints `A` and `C`. When `non_transitive_rescue_threshold` is set, cluster members are ordered canonically by `WinnerPolicy` and verified against elected representatives via `MinHashSignature::estimate_jaccard`; non-matching members are promoted back into surviving representatives.
+
+---
+
+### 3. Bounded-RAM NVMe Out-of-Core Sorting (`corpus-dedup-core::external_sort`)
+
+**Why it exists:** At tens or hundreds of millions of documents, holding all `b * N` LSH band entries or exact digests in RAM causes OOM.
+
+**How it works:**
+- Enable via `ExactConfig::with_spill(SpillConfig)` or `FuzzyConfig::with_spill(SpillConfig)`.
+- Fixed-width binary records (`ExactRecord`: 20 bytes; `BandEntry`: 14 bytes) are buffered up to `memory_budget_bytes`, sorted by `(partition_id, record)`, and flushed via `SpillWriter` one shard file at a time—holding at most **one open file descriptor** during writes (immune to macOS/Linux `EMFILE`).
+- Each shard partition is read back via `SpillReader` and sorted independently in bounded RAM. If extreme key skew causes a single partition to exceed `memory_budget_bytes`, it automatically splits into sorted runs and streams through a k-way min-heap merge.
+- Temporary shards live inside `tempfile::TempDir` and clean up automatically on drop. Decisions match full in-memory execution **100% identically**.
+
+---
+
+### 4. Tier 3 — Semantic Deduplication & D4 Weighting (`corpus-dedup-semantic`)
+
+**What it catches:** Paraphrases, translations, and LLM-generated synthetic near-duplicates whose wording differs completely (escaping Exact and MinHash) while carrying nearly identical meaning in embedding space.
+
+**How it works:**
+1. **L2 Normalization (`vector.rs`)**: Validates uniform dimensionality, finite coordinates, and non-zero norms, scaling every embedding to unit length so cosine similarity reduces to an 8-wide SIMD-friendly `f32` dot product (`dot_f32_8wide`). Documents with `embedding: None` pass through safely as unique singletons.
+2. **Spherical K-Means++ Partitioning (`kmeans.rs`)**: Deterministically clusters normalized embeddings into \(K\) macro-clusters (rule of thumb \(K \approx \sqrt{N}\); supports exact Lloyd and Mini-Batch modes) to prune cross-topic comparisons and avoid \(O(N^2)\) full-corpus dot products.
+3. **Intra-Cluster Pairwise Cosine Deduplication (`deduplicator.rs`)**: Processes each K-Means macro-cluster in parallel via Rayon. Members are ordered by `WinnerPolicy` (breaking policy ties via `CentroidTieBreak::CloserToCentroid` or `FartherFromCentroid`, then lowest `DocId`) and greedily deduplicated against surviving representatives with cosine similarity `>= cosine_threshold` (default `0.92`)—naturally non-transitive with zero \(c \times c\) matrix allocation.
+4. **D4 Cluster-Density Reweighting (`d4.rs`)**: Assigns each surviving representative `d4_weight = cluster_size^(-alpha)` in `(0.0, 1.0]` (`0.0` for duplicates), down-weighting crowded regions of embedding space while preserving rare/diverse topics at weight `1.0` for downstream training DataLoaders.
 - References: [SemDeDup (Abbas et al., 2023)](https://arxiv.org/abs/2303.09540), [D4 (Tirumala et al., NeurIPS 2023)](https://arxiv.org/abs/2308.12284).
+
+---
+
+## Multi-Tier Pipeline Presets (`DedupPipeline`)
+
+Because the three tiers differ dramatically in compute cost and prerequisites (Exact & Fuzzy are pure CPU text-only; Semantic requires upstream GPU embeddings), `PipelineConfig` provides named presets for real-world workloads:
+
+| Preset | Active Funnel | Best For |
+|---|---|---|
+| `PipelineConfig::exact_and_fuzzy()` | `Exact -> Fuzzy` | Large-scale pure-CPU web/pretraining corpora without embeddings (Common Crawl, FineWeb, DCLM) |
+| `PipelineConfig::exact_and_semantic()` | `Exact -> Semantic` | SFT, QA, instruction, and synthetic datasets with embeddings where texts are short or heavily paraphrased |
+| `PipelineConfig::full()` *(default)* | `Exact -> Fuzzy -> Semantic` | High-value long-document curation or mid-training / annealing corpora that carry embeddings |
+| `PipelineConfig::exact_only()` | `Exact` | Ultra-low-latency ingestion or code/math sets requiring zero fuzzy false positives |
+| `PipelineConfig::semantic_only()` | `Semantic` | Corpora already lexically deduplicated upstream needing SemDeDup + D4 diversity weights |
+
+When multiple tiers run in sequence, `DedupPipeline` canonically resolves cross-tier `duplicate_of` chains so every duplicate points directly to its **final surviving representative** and shares one unified `cluster_id`, while preserving the earliest `DedupTier` (`Exact > Fuzzy > Semantic`) that flagged it.
+
+---
 
 ## Benchmarks
 
@@ -63,16 +148,20 @@ Measured with `cargo run --release --example bench` on `aarch64` macOS (18 logic
 | End-to-End Fuzzy OPH (4 MiB Spill) | 10,000 docs (15.3 MiB) | 14.37 ms | **1,062.3 MiB/s** | 100% identical to in-memory |
 | Tier 3 Semantic (K-Means + Cosine + D4) | 5,000 × 256-dim embeddings, K=64 | 13.74 ms | **364,000 docs/s** | Threshold 0.92 |
 
+---
+
 ## Workspace Crates
 
 | Crate | Purpose |
 |---|---|
-| `corpus-dedup-core` | Shared `DocId`, `DocMeta`, `DocRecord`, `DedupDecision`, `WinnerPolicy`, `Deduplicator`, `DedupError`, and NVMe `ExternalBucketSorter` |
-| `corpus-dedup-exact` | Tier 1 128-bit exact deduplication (`XXH3-128` / `BLAKE3`, `decontam-norm` normalization, spill support) |
-| `corpus-dedup-fuzzy` | Tier 2 Mersenne \(2^{61}-1\) MinHash, OPH, LSH banding + S-curve solver, star-graph emitter, lock-free DSU, non-transitive rescue |
+| `corpus-dedup-core` | Core domain models (`DocId`, `DocMeta`, `DocRecord`, `DedupDecision`), `WinnerPolicy` + built-in policies, `Deduplicator` trait, shared `SplitMix64` / cluster utilities, and NVMe `ExternalBucketSorter` (`SpillReader` / `SpillWriter`) |
+| `corpus-dedup-exact` | Tier 1 128-bit exact deduplication (`XXH3-128` / `BLAKE3`, `decontam-norm` normalization, out-of-core spill) |
+| `corpus-dedup-fuzzy` | Tier 2 shingling, `MinHashSketcher` (`MersenneMinHasher` & `OphMinHasher`), LSH banding + S-curve solver, star-graph emitter, `SerialDsu` / lock-free `ParallelDsu`, and non-transitive rescue |
 | `corpus-dedup-semantic` | Tier 3 SIMD spherical K-Means++, intra-cluster cosine deduplication, and D4 weights |
-| `corpus-dedup-arrow` | Standalone Apache Arrow v59 zero-copy `RecordBatchDeduplicator` (zero Parquet dependencies) |
-| `corpus-dedup-rs` | Facade crate, 3-tier `DedupPipeline`, and `corpus-dedup` JSONL CLI |
+| `corpus-dedup-arrow` | Standalone Apache Arrow v59 zero-copy `RecordBatchDeduplicator` (zero Parquet deps; supports `Utf8`/`LargeUtf8`/`Utf8View`, `FixedSizeList(Float32)`, and `Arc::clone` pass-through) |
+| `corpus-dedup-rs` | Facade crate, multi-tier `DedupPipeline` + presets, and `corpus-dedup` JSONL CLI |
+
+---
 
 ## Quickstart
 
@@ -94,15 +183,17 @@ assert_eq!(output.decisions[0].duplicate_of, Some(DocId(2)));
 
 ### Apache Arrow v59 (`corpus-dedup-arrow`)
 
+Column names are fully configurable (only the text or embedding column is required; ID and quality columns are optional):
+
 ```rust
 use corpus_dedup_arrow::{ArrowConfig, ArrowDeduplicator, RecordBatchDeduplicator};
 use corpus_dedup_rs::{DedupPipeline, HighestQuality, PipelineConfig};
 
 let pipeline = DedupPipeline::new(PipelineConfig::full(), HighestQuality)?;
-let config = ArrowConfig::for_text_column("text")
-    .with_doc_id_column("doc_id")
-    .with_quality_column("quality")
-    .with_embedding_column("embedding");
+let config = ArrowConfig::for_text_column("content")
+    .with_doc_id_column("id")          // optional; defaults to row index 0..N
+    .with_quality_column("edu_score")  // optional
+    .with_embedding_column("vec");     // optional FixedSizeList(Float32)
 
 let op = ArrowDeduplicator::new(pipeline, config);
 let tagged_batch = op.deduplicate_batch(&input_batch)?; // input columns retained via Arc::clone
@@ -111,14 +202,14 @@ let tagged_batch = op.deduplicate_batch(&input_batch)?; // input columns retaine
 ### CLI (`corpus-dedup`)
 
 ```bash
-# Exact + Fuzzy text corpus deduplication (non-destructive JSONL tagging)
+# Exact + Fuzzy text corpus deduplication with OPH and bounded-RAM NVMe spill
 corpus-dedup run --preset exact-fuzzy -i corpus.jsonl -o tagged.jsonl \
   --policy highest-quality --quality-field quality --oph \
   --spill-dir /tmp/dedup-spill --memory-budget-mb 512
 
-# Exact + Semantic for SFT / synthetic datasets with embeddings
-corpus-dedup run --preset exact-semantic -i sft.jsonl -o sft_tagged.jsonl \
-  --embedding-field embedding --cosine-threshold 0.92 --clusters 64
+# Exact + Semantic for SFT / synthetic datasets with embeddings (stdin -> stdout)
+cat sft.jsonl | corpus-dedup run --preset exact-semantic \
+  --embedding-field embedding --cosine-threshold 0.92 --clusters 64 --stats-json
 ```
 
 ## License

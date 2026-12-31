@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 
 use corpus_dedup_core::{
-    validate_doc_batch, BuiltInPolicy, DedupDecision, DedupTier, Deduplicator, DocId, DocRecord,
-    Result, WinnerPolicy,
+    init_unique_decisions, validate_doc_batch, BuiltInPolicy, DedupDecision, DedupTier,
+    Deduplicator, DocId, DocRecord, Result, WinnerPolicy,
 };
 use corpus_dedup_exact::ExactDeduplicator;
 use corpus_dedup_fuzzy::FuzzyDeduplicator;
@@ -162,10 +162,7 @@ impl<P: WinnerPolicy + Clone> Deduplicator for DedupPipeline<P> {
             return Ok(Vec::new());
         }
 
-        let mut decisions: Vec<DedupDecision> = docs
-            .iter()
-            .map(|doc| DedupDecision::unique(doc.meta.id))
-            .collect();
+        let mut decisions = init_unique_decisions(docs);
         let mut surviving: Vec<usize> = (0..docs.len()).collect();
 
         if let Some(ref exact) = self.exact {
@@ -186,7 +183,8 @@ impl<P: WinnerPolicy + Clone> Deduplicator for DedupPipeline<P> {
 #[cfg(test)]
 mod tests {
     use corpus_dedup_core::{
-        BuiltInPolicy, DedupTier, Deduplicator, DocId, DocRecord, HighestQuality, LowestId,
+        validate_decisions, BuiltInPolicy, DedupTier, Deduplicator, DocId, DocRecord,
+        HighestQuality, LowestId,
     };
     use corpus_dedup_fuzzy::{FuzzyConfig, LshConfig, MinHashConfig, ShingleMode};
     use corpus_dedup_semantic::SemanticConfig;
@@ -261,11 +259,7 @@ mod tests {
         let d = &output.decisions;
 
         // Strict 1:1 row conservation and decision invariant checks.
-        assert_eq!(d.len(), docs.len());
-        for (idx, decision) in d.iter().enumerate() {
-            assert_eq!(decision.doc_id, docs[idx].meta.id);
-            assert!(decision.validate().is_ok());
-        }
+        validate_decisions(&docs, d).expect("valid aligned pipeline decisions");
 
         // Doc 1 caught by Fuzzy against Doc 3.
         assert!(d[0].is_duplicate);
@@ -306,7 +300,7 @@ mod tests {
         assert_eq!(output.stats.fuzzy_duplicates, 1);
         assert_eq!(output.stats.semantic_duplicates, 1);
         assert_eq!(output.stats.total_duplicates(), 3);
-        assert!((output.stats.dedup_ratio() - 0.6).abs() < 1e-12);
+        more_asserts::assert_lt!((output.stats.dedup_ratio() - 0.6).abs(), 1e-12);
     }
 
     #[test]

@@ -195,6 +195,8 @@ fn s_curve_error(b: usize, r: usize, threshold: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use more_asserts::{assert_ge, assert_gt, assert_le, assert_lt};
+
     use super::LshConfig;
 
     #[test]
@@ -212,7 +214,7 @@ mod tests {
         for step in 1..100 {
             let j = step as f64 / 100.0;
             let p = cfg.candidate_probability(j);
-            assert!(p >= prev, "S-curve not monotonic at j={j}: {p} < {prev}");
+            assert_ge!(p, prev, "S-curve not monotonic at j={j}");
             prev = p;
         }
 
@@ -221,9 +223,9 @@ mod tests {
         let p80 = cfg.candidate_probability(0.80);
         let p85 = cfg.candidate_probability(0.85);
         let p30 = cfg.candidate_probability(0.30);
-        assert!((p80 - 0.6773).abs() < 1e-3, "p(0.80)={p80}");
-        assert!((p85 - 0.9240).abs() < 1e-3, "p(0.85)={p85}");
-        assert!(p30 < 1e-5, "p(0.30)={p30}");
+        assert_lt!((p80 - 0.6773).abs(), 1e-3);
+        assert_lt!((p85 - 0.9240).abs(), 1e-3);
+        assert_lt!(p30, 1e-5);
     }
 
     #[test]
@@ -235,16 +237,17 @@ mod tests {
 
         for target in [0.70, 0.75, 0.80, 0.85] {
             let cfg = LshConfig::from_threshold(target, 260).expect("valid solver params");
-            assert!(cfg.num_hashes() <= 260);
+            assert_le!(cfg.num_hashes(), 260);
             let t = cfg.inflection_threshold();
-            assert!(
-                (t - target).abs() < 0.06,
+            assert_lt!(
+                (t - target).abs(),
+                0.06,
                 "target={target}, solved=({}, {}), inflection={t:.4}",
                 cfg.num_bands,
                 cfg.rows_per_band
             );
-            assert!(cfg.candidate_probability((target + 0.10).min(0.99)) > 0.85);
-            assert!(cfg.candidate_probability((target - 0.30).max(0.01)) < 0.05);
+            assert_gt!(cfg.candidate_probability((target + 0.10).min(0.99)), 0.85);
+            assert_lt!(cfg.candidate_probability((target - 0.30).max(0.01)), 0.05);
         }
     }
 }

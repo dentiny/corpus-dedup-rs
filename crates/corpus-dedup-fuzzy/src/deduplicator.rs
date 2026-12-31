@@ -4,8 +4,8 @@
 use std::collections::HashMap;
 
 use corpus_dedup_core::{
-    validate_doc_batch, BuiltInPolicy, DedupDecision, DedupError, DedupTier, Deduplicator,
-    DocRecord, ExternalBucketSorter, Result, SpillConfig, WinnerPolicy,
+    check_u32_capacity, init_unique_decisions, validate_doc_batch, BuiltInPolicy, DedupDecision,
+    DedupTier, Deduplicator, DocRecord, ExternalBucketSorter, Result, SpillConfig, WinnerPolicy,
 };
 use rayon::prelude::*;
 
@@ -242,12 +242,7 @@ impl<P: WinnerPolicy> Deduplicator for FuzzyDeduplicator<P> {
         if docs.is_empty() {
             return Ok(Vec::new());
         }
-        if docs.len() > u32::MAX as usize {
-            return Err(DedupError::CapacityExceeded {
-                count: docs.len(),
-                max: u32::MAX as usize,
-            });
-        }
+        check_u32_capacity(docs.len())?;
 
         let use_parallel = docs.len() >= self.config.parallel_threshold;
         let ComponentResult {
@@ -275,10 +270,7 @@ impl<P: WinnerPolicy> Deduplicator for FuzzyDeduplicator<P> {
             }
         }
 
-        let mut decisions: Vec<DedupDecision> = docs
-            .iter()
-            .map(|doc| DedupDecision::unique(doc.meta.id))
-            .collect();
+        let mut decisions = init_unique_decisions(docs);
 
         for members in clusters.values() {
             resolve_cluster(
@@ -298,8 +290,8 @@ impl<P: WinnerPolicy> Deduplicator for FuzzyDeduplicator<P> {
 #[cfg(test)]
 mod tests {
     use corpus_dedup_core::{
-        BuiltInPolicy, DedupTier, Deduplicator, DocId, DocRecord, HighestQuality, LowestId,
-        SpillConfig,
+        validate_decisions, BuiltInPolicy, DedupTier, Deduplicator, DocId, DocRecord,
+        HighestQuality, LowestId, SpillConfig,
     };
 
     use super::FuzzyDeduplicator;
@@ -340,10 +332,7 @@ mod tests {
         ];
 
         let decisions = dedup.deduplicate(&docs).expect("fuzzy dedup succeeds");
-        assert_eq!(decisions.len(), 4);
-        for d in &decisions {
-            assert!(d.validate().is_ok());
-        }
+        validate_decisions(&docs, &decisions).expect("valid aligned decisions");
 
         // DocId(2) beats DocId(1) under HighestQuality.
         assert!(decisions[0].is_duplicate);

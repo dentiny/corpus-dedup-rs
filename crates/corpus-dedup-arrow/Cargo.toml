@@ -20,3 +20,4 @@ corpus-dedup-exact.workspace = true
 corpus-dedup-fuzzy.workspace = true
 corpus-dedup-rs = { path = "../.." }
 corpus-dedup-semantic.workspace = true
+more-asserts.workspace = true

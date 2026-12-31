@@ -285,6 +285,7 @@ dependencies = [
  "corpus-dedup-fuzzy",
  "corpus-dedup-rs",
  "corpus-dedup-semantic",
+ "more-asserts",
  "thiserror",
 ]
 
@@ -292,6 +293,7 @@ dependencies = [
 name = "corpus-dedup-core"
 version = "0.1.0"
 dependencies = [
+ "more-asserts",
  "serde",
  "serde_json",
  "tempfile",
@@ -317,6 +319,7 @@ version = "0.1.0"
 dependencies = [
  "corpus-dedup-core",
  "decontam-norm",
+ "more-asserts",
  "rayon",
  "serde",
  "tempfile",
@@ -333,6 +336,7 @@ dependencies = [
  "corpus-dedup-fuzzy",
  "corpus-dedup-semantic",
  "decontam-norm",
+ "more-asserts",
  "rayon",
  "serde",
  "serde_json",
@@ -344,6 +348,7 @@ name = "corpus-dedup-semantic"
 version = "0.1.0"
 dependencies = [
  "corpus-dedup-core",
+ "more-asserts",
  "rayon",
  "serde",
 ]
@@ -563,6 +568,12 @@ name = "memchr"
 version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
+
+[[package]]
+name = "more-asserts"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fafa6961cabd9c63bcd77a45d7e3b7f3b552b70417831fb0f56db717e72407e"
 
 [[package]]
 name = "num-bigint"
